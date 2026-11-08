@@ -114,8 +114,10 @@ class CombCegis:
         registers: list[tuple[str, int]] | None = None,
         on_event: Callable[..., None] | None = None,
         timeout: float | None = None,
+        minimize_cores: bool = False,
     ):
         self.d = design
+        self.minimize_cores = minimize_cores
         anon = design.input_names(r"^_anon\d+$")
         if anon:
             raise AnonymousX(f"{len(anon)} anonymous X input(s), e.g. {anon[:5]}")
@@ -256,9 +258,32 @@ class CombCegis:
         r, lits = solver_core(self.solver, [formula], literals, timeout_s=self.timeout)
         if r != "unsat":
             raise RuntimeError(f"counterexample did not reproduce with selects as assumptions ({r})")
+        if self.minimize_cores:
+            lits = self._minimize_core(formula, lits)
         core = [self.sels[n] if v else z3.Not(self.sels[n]) for n, v in lits]
         self.cores.append(list(lits))
         return [n for n, _ in lits], core
+
+    def _minimize_core(self, formula: z3.BoolRef, lits: list[tuple[str, bool]]) -> list[tuple[str, bool]]:
+        """Drop literals one at a time while the rest still violate the spec on
+        this cex: an irreducible core. The formula is over the selects alone (the
+        cex is folded in), so each check is small. Negative literals go first:
+        they name cuts that could mask the failure, and are what makes a core
+        large without making it any more specific."""
+        s = z3.SolverFor("QF_BV")
+        if self.timeout is not None:
+            s.set("timeout", int(self.timeout * 1000))
+        s.add(formula)
+        as_bool = lambda nv: self.sels[nv[0]] if nv[1] else z3.Not(self.sels[nv[0]])  # noqa: E731
+        keep = list(lits)
+        for lit in sorted(lits, key=lambda nv: nv[1]):
+            if lit not in keep:
+                continue
+            trial = [x for x in keep if x != lit]
+            if s.check(*map(as_bool, trial)) == z3.unsat:
+                got = {str(c) for c in s.unsat_core()}
+                keep = [x for x in trial if str(as_bool(x)) in got]
+        return keep
 
     def add_cex(self, cex: dict):
         self.synth.add(self._cex_formula(cex, self.sel_bv))

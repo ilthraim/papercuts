@@ -74,10 +74,13 @@ class Selection:
 
 def select_cuts(man: Manifest, workdir: str, solver: str = "auto", timeout: float | None = None,
                 individual: bool = True, pin_off: list[str] = (), verbose: bool = False,
-                on_event: Callable[..., None] | None = None, slang_args: tuple[str, ...] = ()) -> Selection:
+                on_event: Callable[..., None] | None = None, slang_args: tuple[str, ...] = (),
+                minimize_cores: bool = False) -> Selection:
     """`pin_off`: ids of testable cuts to hold off rather than search (the
     pipeline's no-ops, whose cut source would not match what the mux does).
-    `slang_args`: extra read_slang options for every netlist built here."""
+    `slang_args`: extra read_slang options for every netlist built here.
+    `minimize_cores`: shrink each conflict core to an irreducible one
+    (CombCegis._minimize_core)."""
     workdir = os.path.abspath(workdir)
     os.makedirs(workdir, exist_ok=True)
     emit = on_event or (lambda kind, **fields: None)
@@ -136,7 +139,7 @@ def select_cuts(man: Manifest, workdir: str, solver: str = "auto", timeout: floa
     inert = [c.port for c in man.untested if c.port and c.port in design.inputs] + [c.port for c in pinned]
     loop = CombCegis(design, verbose=verbose, solver=solver, exclusive=man.exclusive_ports,
                      selects=[c.port for c in testable], pin_zero=inert, registers=registers,
-                     on_event=on_event, timeout=timeout)
+                     on_event=on_event, timeout=timeout, minimize_cores=minimize_cores)
     emit("stage", name="loop", selects=len(testable))
     try:
         res = loop.run()

@@ -98,6 +98,21 @@ def test_in_process_solver_agrees():
     assert on(c.run()) == ["pc_sel3"]
 
 
+def test_minimized_cores_agree():
+    # same answers; every minimized core still fails its cex and loses any literal
+    for name, expect in [("poly", ["pc_sel0", "pc_sel2", "pc_sel3", "pc_sel4"]), ("seq", ["pc_sel3"]),
+                         ("seqpipe", ["pc_sel3"])]:
+        c, res = run_loop(name, minimize_cores=True)
+        assert on(res) == expect, name
+        for cex, lits in zip(c.cex_traces, c.cores):
+            formula = c._cex_formula(cex, c.sel_bv)
+            for drop in range(len(lits) + 1):
+                kept = [lit for i, lit in enumerate(lits) if i != drop]
+                s = z3.Solver()
+                s.add(formula, *[c.sels[n] if v else z3.Not(c.sels[n]) for n, v in kept])
+                assert s.check() == (z3.unsat if drop == len(lits) else z3.sat), (name, lits, drop)
+
+
 def test_next_state_is_part_of_the_spec():
     # seqpipe's output is registered: ok in frame 0 reads only states, which R
     # makes equal. Every refutation is therefore R after the step failing.
