@@ -51,6 +51,15 @@ def test_simulation_refutes_only_the_invalid_cut():
         assert set(m.falsify(SELECTS, runs=64, steps=5)) == {"pc_sel0", "pc_sel1"}
 
 
+def test_free_selects_cover_every_subset():
+    # one proof for {}, {pc_sel0}; adding pc_sel1 as a parameter admits a bad set
+    with tempfile.TemporaryDirectory() as tmp:
+        m = OneStep.from_files(CTR, "ctr_muxed", os.path.join(tmp, "work"), SELECTS, reset="rst")
+        p = os.path.join(tmp, "fam.btor")
+        assert m.check(set(), p, timeout=60, free={"pc_sel0"}).verdict == "proven"
+        assert m.check(set(), p, timeout=60, free=set(SELECTS)).verdict == "cex"
+
+
 def test_set_and_inert_selects():
     with tempfile.TemporaryDirectory() as tmp:
         m = OneStep.from_files(CTR, "ctr_muxed", os.path.join(tmp, "work"), SELECTS, reset="rst")

@@ -259,13 +259,20 @@ class OneStep:
         self.order.append(nid)
 
     # ------------------------------------------------------------ model
-    def model(self, on: set[str]) -> tuple[str, int]:
+    def model(self, on: set[str], free: set[str] = frozenset()) -> tuple[str, int]:
         """BTOR2 whose single `bad` is "A and B differ" for the selects in `on`
         (module docstring). Returns (text, number of compared signals); 0 means
-        no output or register reads the selects, and the text has no `bad`."""
-        unknown = set(on) - self.selects
+        no output or register reads the selects, and the text has no `bad`.
+
+        `free`: selects that are parameters instead, each a state with no init
+        and itself as next: any value, fixed for the whole run. A proof then
+        holds for every subset of `free` (with `on` added) at once."""
+        unknown = (set(on) | set(free)) - self.selects
         if unknown:
             raise ValueError(f"not selects: {sorted(unknown)}")
+        if set(on) & set(free):
+            raise ValueError(f"both on and free: {sorted(set(on) & set(free))}")
+        live = set(on) | set(free)
         out: list[str] = []
         ids = iter(range(1, 1 << 62))
         sort_id = {}
@@ -287,18 +294,37 @@ class OneStep:
             out.append(" ".join(parts))
             return n
 
+        # `first` is 1 in step 0 only, and drives reset: asserted exactly then. A
+        # driven input rather than a constraint keeps the proof's invariant over
+        # registers alone (pono encodes a constraint with a monitor state of its own).
+        first = rst = None
+        if self.reset is not None:
+            first = next(ids)
+            out += [f"{first} state {bit} _first", f"{next(ids)} init {bit} {first} {one}",
+                    f"{next(ids)} next {bit} {first} {zero}"]
+            rst = first
+            if self.reset_low:
+                rst = next(ids)
+                out.append(f"{rst} not {bit} {first}")
         a: dict[int, int] = {}
         for nid in self.order:  # copy A: the original, every select 0
             nd = self.nodes[nid]
             if nd.op == "input" and nd.sym in self.selects:
                 a[nid] = zero
+            elif nd.op == "input" and rst is not None and nd.sym == self.reset:
+                a[nid] = rst
             else:
                 a[nid] = emit(nd, [a[x] for x in nd.args])
         b: dict[int, int] = {}
-        for nid in self.order:  # copy B: only the cone of `on`
+        params = []
+        for nid in self.order:  # copy B: only the cone of `on` and `free`
             nd = self.nodes[nid]
-            if not (self.deps[nid] & on):
+            if not (self.deps[nid] & live):
                 b[nid] = a[nid]
+            elif nd.op == "input" and nd.sym in free:
+                b[nid] = n = next(ids)
+                out.append(f"{n} state {bit} {nd.sym}")
+                params.append(n)
             elif nd.op == "input":
                 b[nid] = one
             else:
@@ -307,6 +333,8 @@ class OneStep:
             out.append(f"{next(ids)} init {sort_id[sid]} {a[st]} {a[val]}")
         for sid, st, val in self.next:
             out.append(f"{next(ids)} next {sort_id[sid]} {a[st]} {a[val]}")
+        for p in params:
+            out.append(f"{next(ids)} next {bit} {p} {p}")
         for c in self.constraints:
             out.append(f"{next(ids)} constraint {a[c]}")
 
@@ -323,19 +351,7 @@ class OneStep:
             n = next(ids)
             out.append(f"{n} or {bit} {acc} {d}")
             acc = n
-        if self.reset is not None:
-            # `first` is 1 in step 0 only; reset is asserted exactly then
-            first = next(ids)
-            out += [f"{first} state {bit} _first", f"{next(ids)} init {bit} {first} {one}",
-                    f"{next(ids)} next {bit} {first} {zero}"]
-            rst = a[self.inputs[self.reset]]
-            if self.reset_low:
-                n = next(ids)
-                out.append(f"{n} not {bit} {rst}")
-                rst = n
-            n = next(ids)
-            out.append(f"{n} eq {bit} {rst} {first}")
-            out.append(f"{next(ids)} constraint {n}")
+        if first is not None:
             nf, gated = next(ids), next(ids)
             out += [f"{nf} not {bit} {first}", f"{gated} and {bit} {nf} {acc}"]
             acc = gated
@@ -344,13 +360,13 @@ class OneStep:
 
     # ------------------------------------------------------------ check
     def check(self, on: set[str], path: str, engine: str = "mbic3", timeout: float = 60.0,
-              bmc_timeout: float = 10.0) -> Verdict:
+              bmc_timeout: float = 10.0, free: set[str] = frozenset()) -> Verdict:
         """Write the model for `on` to `path` and run pono on it: BMC first, for
         a short while (IC3 is slow to find the shallow traces most invalid cuts
         have), then `engine` for the rest of `timeout`. mbic3 needs no
         interpolating solver (pono's ic3ia wants MathSAT, which oss-cad-suite's
         build lacks)."""
-        text, compared = self.model(on)
+        text, compared = self.model(on, free)
         with open(path, "w") as f:
             f.write(text)
         if not compared:
