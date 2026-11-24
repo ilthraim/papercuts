@@ -705,19 +705,33 @@ private:
     // run's narrowing (nullopt for a dimension with no known bounds). Narrowing only edits
     // the declaration, so a constant select that reaches the dropped bits
     // (`x[3:0]`, `x[3]` once x is `[2:0]`) would be out of range; selects are
-    // rewritten against this (see handle(IdentifierSelectNameSyntax)). A bare
-    // name connected to an input port is padded back to its declared width
-    // (padNarrowedConnection).
+    // rewritten against this (see handle(IdentifierSelectNameSyntax)).
+    //
+    // Every read of a narrowed value -- a bare name, or an element of an unpacked
+    // array -- is rewritten to `readTemplate`: the declared-width value the
+    // intermediate-wire companion (and so the mux, with its select on) would
+    // carry, built only from bits the narrowed declaration still has, with the
+    // dropped bits filled with 0 (or the new sign bit, for a signed outermost cut).
+    // So a narrowed cut means exactly what the companion / mux means, in every
+    // context: concatenations, reductions, signedness, $bits. `@@` stands for the
+    // signal (or element) the template is applied to. Unset when the shape cannot
+    // be expressed that way (a non-literal or ascending narrowed dimension); such a
+    // read is recorded in `narrowGaps` and left as before.
     struct NarrowedSignal {
         size_t numUnpacked = 0;
         bool isSigned = false;
         std::vector<std::optional<std::pair<int, int>>> origDims;
         std::vector<std::optional<std::pair<int, int>>> newDims;
         std::vector<bool> narrowed;
+        std::optional<std::string> readTemplate;
     };
     std::unordered_map<std::string, NarrowedSignal> narrowedSignals;
     void rewriteNarrowedSelect(const IdentifierSelectNameSyntax& node, const NarrowedSignal& sig);
-    void padNarrowedConnection(const IdentifierNameSyntax& node, const NarrowedSignal& sig);
+    void replaceWithNarrowedRead(const SyntaxNode& node, const std::string& operand, const NarrowedSignal& sig);
+    // Narrowed-signal uses the last cut left in a form whose meaning differs from
+    // the companion wire's: "<kind>: <signal>". The mux of such a cut does not
+    // reproduce it exactly.
+    std::vector<std::string> narrowGapsList;
 
     // Ternary remover variables
     std::vector<const ConditionalExpressionSyntax*> ternaryNodes;
@@ -744,6 +758,7 @@ private:
         nodesToShrink.clear();
         runMap.clear();
         narrowedSignals.clear();
+        narrowGapsList.clear();
         ternaryNodesToChange.clear();
         ifNodesToChange.clear();
         caseNodesToChange.clear();
@@ -815,6 +830,10 @@ public:
     // cut, the current bit width of the targeted packed dimension (so the caller
     // can bound an iterative shrink at width-1); 0 for every non-bitshrink cut.
     std::vector<size_t> cutShrinkWidths();
+    // Narrow mode: uses of narrowed signals the last cutIndex/cutIndexText call
+    // could not rewrite to the companion's value ("<kind>: <signal>"). Empty when
+    // the cut means exactly what its mux means.
+    std::vector<std::string> narrowGaps() const { return narrowGapsList; }
 
     std::vector<std::shared_ptr<SyntaxTree>> shrinkAllBits();
     std::vector<std::shared_ptr<SyntaxTree>> removeAllTernaries();

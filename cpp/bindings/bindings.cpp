@@ -169,6 +169,9 @@ NB_MODULE(pypercuts, m) {
         .def("cut_pairs", &papercuts::Papercutter::cutPairs,
              "Mutually exclusive cut index pairs (the two halves of one site).")
         .def("cut_shrink_widths", &papercuts::Papercutter::cutShrinkWidths)
+        .def("narrow_gaps", &papercuts::Papercutter::narrowGaps,
+             "Narrow mode: uses of narrowed signals the last cut left in a form whose meaning "
+             "differs from the companion wire's (and so from its mux), as '<kind>: <signal>'.")
         .def("shrink_all_bits", [](papercuts::Papercutter& p) { return standalone(p.shrinkAllBits()); })
         .def("remove_all_ternaries", [](papercuts::Papercutter& p) { return standalone(p.removeAllTernaries()); })
         .def("remove_all_ifs", [](papercuts::Papercutter& p) { return standalone(p.removeAllIfs()); })

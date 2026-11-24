@@ -2126,6 +2126,23 @@ void Papercutter::selectCuts(const std::vector<size_t>& indicesToCut,
             else
                 sig.newDims.push_back(range);
         }
+        // The companion's value, as the intermediate-wire strategy would assign it
+        // (buildIntermediateRhs), applied to whatever is read: every retained
+        // position is selected by its original index, which the narrowed
+        // declaration still has, as long as each narrowed dimension is a
+        // descending literal range ([7:0] drops 7). An ascending one drops its
+        // highest index, the least significant position, so the indices no longer
+        // line up: no template, and its reads are recorded as gaps.
+        if (auto described = describeDims(*dims, targets)) {
+            bool aligned = true;
+            for (const auto& d : *described)
+                if (d.drop > 0 && d.left < d.right)
+                    aligned = false;
+            if (aligned) {
+                std::string t = buildIntermediateRhs("@@", *described, sig.isSigned);
+                sig.readTemplate = sig.isSigned ? "$signed(" + t + ")" : t;
+            }
+        }
         narrowedSignals[std::string(decl->name.valueText())] = std::move(sig);
     }
 }
@@ -2681,6 +2698,37 @@ static bool isAssignmentWriteTarget(const SyntaxNode& node, const PortDirections
     return isOutputConnection(cur, ports);
 }
 
+namespace {
+// A write that covers a narrowed dimension below the ones it selects (`pk = v`
+// with pk's inner dimension narrowed) is truncated as a whole flattened vector,
+// so every element takes other bits than before; the companion, keeping the
+// original declaration, does not. Writing element by element (`pk[1] = v`)
+// truncates each element by itself and is fine.
+template<typename Sig>
+bool reshapingWrite(const Sig& sig, size_t packedSelected) {
+    for (size_t d = packedSelected + 1; d < sig.narrowed.size(); ++d)
+        if (sig.narrowed[d])
+            return true;
+    return false;
+}
+} // namespace
+
+// A use of a signal that reads its value: not a write target (any assignment
+// LHS, an output/inout connection), not the operand of ++/--, and not inside an
+// event control, where padding would only restate the sensitivity.
+static bool isNarrowedRead(const SyntaxNode& node, const PortDirections* ports) {
+    if (isAssignmentWriteTarget(node, ports))
+        return false;
+    const SyntaxNode* p = node.parent;
+    if (p && (p->kind == SyntaxKind::PostincrementExpression || p->kind == SyntaxKind::PostdecrementExpression ||
+              p->kind == SyntaxKind::UnaryPreincrementExpression ||
+              p->kind == SyntaxKind::UnaryPredecrementExpression))
+        return false;
+    while (p && ExpressionSyntax::isKind(p->kind))
+        p = p->parent;
+    return !(p && p->kind == SyntaxKind::SignalEventExpression);
+}
+
 bool Papercutter::readsForcedSignal(const SyntaxNode& node) const {
     if (node.kind == SyntaxKind::IdentifierName) {
         const auto& id = node.as<IdentifierNameSyntax>();
@@ -2715,12 +2763,29 @@ void Papercutter::handle(const IdentifierNameSyntax& node) {
             return;
         }
     }
-    // Narrow mode never renames reads for bit-shrink. It does pad a narrowed
-    // signal connected to an input port back to its declared width.
+    // Narrow mode reads a narrowed signal as the companion's value: its declared
+    // width, the dropped bits filled (see NarrowedSignal::readTemplate). Writes are
+    // left alone; an assignment truncates to the narrowed declaration by itself --
+    // except inside an LHS concatenation, where the narrower operand shifts every
+    // operand to its left, which the companion does not do.
     if (!shrinkWithIntermediate) {
-        auto it = narrowedSignals.find(std::string(node.identifier.valueText()));
-        if (it != narrowedSignals.end() && connectionDirection(&node, &portDirections).dir == "in")
-            padNarrowedConnection(node, it->second);
+        std::string name{node.identifier.valueText()};
+        auto it = narrowedSignals.find(name);
+        if (it != narrowedSignals.end() && !(node.parent && (node.parent->kind == SyntaxKind::ScopedName ||
+                                                             node.parent->kind == SyntaxKind::MemberAccessExpression))) {
+            const auto& sig = it->second;
+            if (isNarrowedRead(node, &portDirections)) {
+                if (sig.readTemplate && sig.numUnpacked == 0) {
+                    replaceWithNarrowedRead(node, name, sig);
+                    return;
+                }
+                narrowGapsList.push_back("read: " + name);
+            } else if (node.parent && node.parent->kind == SyntaxKind::ConcatenationExpression) {
+                narrowGapsList.push_back("concatenation write: " + name);
+            } else if (sig.numUnpacked == 0 && reshapingWrite(sig, 0)) {
+                narrowGapsList.push_back("inner-dimension write: " + name);
+            }
+        }
         visitDefault(node);
         return;
     }
@@ -2744,9 +2809,54 @@ void Papercutter::handle(const IdentifierSelectNameSyntax& node) {
     // It does fix up constant selects into the bits a shrink dropped. Descend
     // anyway so cuts nested in select-index expressions are still reached.
     if (!shrinkWithIntermediate) {
-        auto it = narrowedSignals.find(std::string(node.identifier.valueText()));
-        if (it != narrowedSignals.end() && !(node.parent && node.parent->kind == SyntaxKind::ScopedName))
-            rewriteNarrowedSelect(node, it->second);
+        std::string name{node.identifier.valueText()};
+        auto it = narrowedSignals.find(name);
+        if (it != narrowedSignals.end() && !(node.parent && (node.parent->kind == SyntaxKind::ScopedName ||
+                                                             node.parent->kind == SyntaxKind::MemberAccessExpression))) {
+            const auto& sig = it->second;
+            const auto& sels = node.selectors;
+            bool read = isNarrowedRead(node, &portDirections);
+            if (sels.size() <= sig.numUnpacked) {
+                // An element of an unpacked array reads as the companion's element.
+                if (read && sels.size() == sig.numUnpacked && sig.readTemplate) {
+                    replaceWithNarrowedRead(node, trimWs(std::string(node.toString())), sig);
+                    return;
+                }
+                if (read)
+                    narrowGapsList.push_back("read: " + name);
+                else if (node.parent && node.parent->kind == SyntaxKind::ConcatenationExpression)
+                    narrowGapsList.push_back("concatenation write: " + name);
+                else if (reshapingWrite(sig, 0))
+                    narrowGapsList.push_back("inner-dimension write: " + name);
+            } else if (read) {
+                // A packed select. A constant one is rewritten below with zeros for
+                // the dropped bits, which is the companion's value except where the
+                // companion sign-fills (a signed outermost cut); a variable one into
+                // a narrowed dimension reads X past the new bound where the
+                // companion reads the fill.
+                for (size_t d = 0; d + sig.numUnpacked < sels.size() && d < sig.narrowed.size(); ++d) {
+                    if (!sig.narrowed[d])
+                        continue;
+                    auto* sel = sels[sig.numUnpacked + d]->selector;
+                    bool constant = false;
+                    if (auto* bit = sel ? sel->as_if<BitSelectSyntax>() : nullptr)
+                        constant = literalIndexOf(bit->expr).has_value();
+                    else if (sel && sel->kind == SyntaxKind::SimpleRangeSelect) {
+                        auto& r = sel->as<RangeSelectSyntax>();
+                        constant = literalIndexOf(r.left) && literalIndexOf(r.right);
+                    }
+                    if (!constant)
+                        narrowGapsList.push_back("variable select: " + name);
+                    else if (sig.isSigned && d == 0)
+                        narrowGapsList.push_back("signed select: " + name);
+                }
+            } else if (node.parent && node.parent->kind == SyntaxKind::ConcatenationExpression) {
+                narrowGapsList.push_back("concatenation write: " + name);
+            } else if (reshapingWrite(sig, sels.size() - sig.numUnpacked)) {
+                narrowGapsList.push_back("inner-dimension write: " + name);
+            }
+            rewriteNarrowedSelect(node, sig);
+        }
         visitDefault(node);
         return;
     }
@@ -2820,6 +2930,26 @@ void Papercutter::handle(const CaseStatementSyntax& node) {
     this->visitDefault(node);
 }
 
+// A read of a narrowed signal (`x`, or `a[i]` of an unpacked array) becomes the
+// companion's value: NarrowedSignal::readTemplate with `@@` standing for the
+// operand. It is the declared width again, so the read means what it meant
+// before the cut in every context, with the dropped bits filled as the companion
+// fills them. That also writes out the extension a bare connection to an input
+// port relied on, which Fusion Compiler needs: it folds a [0:0] net driven only
+// by a constant into a scalar and then refuses to link it to a bus port
+// (LNK-042, rs_decoder). The replacement is visited again, and every select in
+// it is in range of the narrowed declaration, so nothing is rewritten twice.
+void Papercutter::replaceWithNarrowedRead(const SyntaxNode& node, const std::string& operand,
+                                          const NarrowedSignal& sig) {
+    std::string text = *sig.readTemplate;
+    for (size_t pos = 0; (pos = text.find("@@", pos)) != std::string::npos; pos += operand.size())
+        text.replace(pos, 2, operand);
+    std::string trivia;
+    for (const auto& t : node.getFirstToken().trivia())
+        trivia += t.getRawText();
+    replace(node, parse(trivia + text));
+}
+
 // A narrowed declaration drops the high indices of a packed dimension, but a
 // constant select written against the original range (`x[3:0]`, `x[3]`) still
 // names them, which the formal tool rejects as out of range. Give the dropped bits
@@ -2832,53 +2962,6 @@ void Papercutter::handle(const CaseStatementSyntax& node) {
 // Anything else (non-constant or indexed `+:` selects, writes inside an LHS
 // concatenation, ...) is left alone; a cut whose source is then still illegal
 // simply fails its check as before.
-// A narrowed signal connected by name alone to an input port (`.in2(x)`) relies
-// on the port connection extending it implicitly. That is legal and the formal
-// tool accepts it, but Fusion Compiler folds a [0:0] net driven only by a
-// constant into a scalar and then refuses to link it to a bus port (LNK-042,
-// rs_decoder). So write the extension out: pad the narrowed value back to the
-// width the signal was declared with, which is what the connection was sized
-// against before the cut. The dropped bits read as 0, as they do for a bare
-// narrowed read in an expression; a signed signal takes copies of its new top
-// bit and stays signed, so the port still sign-extends it as before.
-// Only the outermost packed dimension may be narrowed: narrowing an inner one
-// reshapes the flattened vector rather than dropping its high bits, so such a
-// connection (and an unpacked or unknown-bound one) is left as written.
-void Papercutter::padNarrowedConnection(const IdentifierNameSyntax& node, const NarrowedSignal& sig) {
-    if (sig.numUnpacked != 0 || sig.origDims.empty())
-        return;
-    int inner = 1;
-    for (size_t d = 0; d < sig.origDims.size(); ++d) {
-        if (!sig.origDims[d] || !sig.newDims[d])
-            return;
-        if (d > 0) {
-            if (sig.narrowed[d])
-                return;
-            inner *= std::abs(sig.origDims[d]->first - sig.origDims[d]->second) + 1;
-        }
-    }
-    int origOuter = std::abs(sig.origDims[0]->first - sig.origDims[0]->second) + 1;
-    int newOuter = std::abs(sig.newDims[0]->first - sig.newDims[0]->second) + 1;
-    int pad = (origOuter - newOuter) * inner;
-    if (pad <= 0)
-        return;
-
-    std::string name{node.identifier.valueText()};
-    std::string text;
-    if (sig.isSigned) {
-        std::string msb = name;
-        for (const auto& dim : sig.newDims)
-            msb += "[" + std::to_string(dim->first) + "]";
-        text = "$signed({" + fillBits(pad, msb) + ", " + name + "})";
-    } else {
-        text = "{" + std::to_string(pad) + "'b0, " + name + "}";
-    }
-    std::string trivia;
-    for (const auto& t : node.getFirstToken().trivia())
-        trivia += t.getRawText();
-    replace(node, parse(trivia + text));
-}
-
 void Papercutter::rewriteNarrowedSelect(const IdentifierSelectNameSyntax& node, const NarrowedSignal& sig) {
     const auto& sels = node.selectors;
     if (sels.size() <= sig.numUnpacked)

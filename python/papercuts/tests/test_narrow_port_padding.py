@@ -1,14 +1,17 @@
-"""Narrow-mode bit-shrink pads a narrowed signal connected to an input port.
+"""Narrow-mode bit-shrink reads a narrowed signal at its declared width, ports included.
 
-Narrowing edits only the declaration, so `.in2(x)` with `x` now `[0:0]` and the
-port still `[4:0]` relies on the connection extending `x` implicitly. That is
-legal SystemVerilog and the formal tool accepts it, but Fusion Compiler folds a
-`[0:0]` net driven only by a constant into a scalar and then will not link it
-to a bus port (LNK-042, then DES-220): opencores rs_decoder's FV result had 31
-such connections. The cutter writes the extension out instead, padding the
-signal back to the width it was declared with. Output connections, connections
-through an expression, inner-dimension narrowing and unresolvable modules are
-left as written.
+Narrowing edits only the declaration. Every read of the narrowed signal is
+rewritten to the value the intermediate-wire companion carries: the declared
+width, the dropped bits filled with 0 (or the new top bit, if signed). Ports are
+where this first mattered: `.in2(x)` with `x` now `[0:0]` and the port still
+`[4:0]` relied on the connection extending `x` implicitly. That is legal and the
+formal tool accepts it, but Fusion Compiler folds a `[0:0]` net driven only by a
+constant into a scalar and then will not link it to a bus port (LNK-042, then
+DES-220): opencores rs_decoder's FV result had 31 such connections. Writing the
+extension out fixes that too. Output connections (writes) and connections to a
+module the direction map does not know are left as written; reads through an
+expression and inner-dimension narrowing are rewritten like any other read
+(test_narrow_reads.py proves every read equal to the companion's).
 """
 
 import os
@@ -125,47 +128,49 @@ def run():
 
     # named input: padded back to the declared 5 bits
     (_, t), = _cuts(pc, "n")
-    assert ".a({1'b0, n})" in _flat(t), t
-    checks.append((t, ".a({1'b0, n})", ".a(n)"))
+    assert ".a({1'b0, n[3:0]})" in _flat(t), t
+    checks.append((t, ".a({1'b0, n[3:0]})", ".a(n)"))
 
     # the rs_decoder shape: shrunk to [0:0], driven only by a constant
     (decl, t), = _cuts(pc, "c", amount=4)
     assert decl == "logic [0:0] c;", decl
-    assert ".a({4'b0, c})" in _flat(t), t
-    checks.append((t, ".a({4'b0, c})", ".a(c)"))
+    assert ".a({{4{1'b0}}, c[0]})" in _flat(t), t
+    checks.append((t, ".a({{4{1'b0}}, c[0]})", ".a(c)"))
 
     # positional input
     (_, t), = _cuts(pc, "r")
-    assert "u2 ({1'b0, r}, sg, pk, out2)" in _flat(t), t
-    checks.append((t, "{1'b0, r}, sg", "r, sg"))
+    assert "u2 ({1'b0, r[3:0]}, sg, pk, out2)" in _flat(t), t
+    checks.append((t, "{1'b0, r[3:0]}, sg", "r, sg"))
 
-    # driven by an output port: a write, left to truncate as before
+    # driven by an output port: a write, left to truncate; its read is padded
     (_, t), = _cuts(pc, "o")
-    assert ".y(o)" in _flat(t), t
+    assert ".y(o)" in _flat(t) and "assign out1 = {1'b0, o[3:0]};" in _flat(t), t
 
-    # read through an expression: sized by the expression, untouched
+    # read through an expression: padded like any read
     (_, t), = _cuts(pc, "e")
-    assert ".a(e & {5{b}})" in _flat(t), t
+    assert ".a({1'b0, e[3:0]} & {5{b}})" in _flat(t), t
+    checks.append((t, "{1'b0, e[3:0]} & {5{b}}", "e & {5{b}}"))
 
     # signed: copies of the new top bit, still signed
     (_, t), = _cuts(pc, "sg")
-    assert ".s($signed({sg[2], sg}))" in _flat(t), t
-    assert "u2 ({1'b0, r}" not in _flat(t) and "u2 (r, $signed({sg[2], sg}), pk, out2)" in _flat(t), t
-    checks.append((t, "$signed({sg[2], sg})", "sg"))
+    assert ".s($signed({sg[2], sg[2:0]}))" in _flat(t), t
+    assert "u2 (r, $signed({sg[2], sg[2:0]}), pk, out2)" in _flat(t), t
+    checks.append((t, "$signed({sg[2], sg[2:0]})", "sg"))
 
-    # packed 2-D: outer narrowing pads a whole element; inner narrowing is left alone
+    # packed 2-D: outer narrowing pads a whole element; inner narrowing rebuilds
+    # each element at its declared width instead of reshaping the vector
     by_decl = dict(_cuts(pc, "pk"))
     t = by_decl["logic [1:0][1:0] pk;"]
-    assert ".k({2'b0, pk})" in _flat(t), t
-    checks.append((t, "{2'b0, pk}", "pk"))
+    assert ".k({{2{1'b0}}, pk[1:0]})" in _flat(t), t
+    checks.append((t, "{{2{1'b0}}, pk[1:0]}", "pk"))
     t = by_decl["logic [2:0][0:0] pk;"]
-    assert ".k(pk)" in _flat(t), t
+    assert ".k({{1'b0, pk[2][0]}, {1'b0, pk[1][0]}, {1'b0, pk[0][0]}})" in _flat(t), t
 
-    # a module the direction map does not know: left alone
+    # a module the direction map does not know: its connection counts as a write
     (_, t), = _cuts(pc, "x")
     assert ".a(x)" in _flat(t), t
 
-    # without a direction map nothing is padded
+    # without a direction map every connection counts as a write
     bare_pc = Papercutter(SyntaxTree.fromText(PARENT))
     (_, t), = _cuts(bare_pc, "n")
     assert ".a(n)" in _flat(t), t
@@ -177,8 +182,8 @@ def run():
             assert flat.count(padded) >= 1
             assert _equivalent(text, text.replace(padded, bare)), (padded, text)
 
-    print("  test_narrow_port_padding: OK (narrowed input connections padded to the declared width; "
-          "outputs, expressions, inner dims, unknown modules untouched; equivalent by yosys)")
+    print("  test_narrow_port_padding: OK (narrowed reads at ports padded to the declared width; "
+          "outputs and unknown modules untouched; padded == implicit extension by yosys)")
 
 
 if __name__ == "__main__":
