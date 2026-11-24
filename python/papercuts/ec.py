@@ -355,12 +355,12 @@ if {[catch {
     # unmapped; this pairs them, bit by bit, and nothing else:
     # - the cut's (spec) bit is an unmapped reset_x too: pair the two free values.
     # - a cut that gives an uninitialized flop (or one bit of it) a constant input
-    #   makes Jasper treat that flop as a constant from power-up, though the
-    #   hardware still powers up free. Give the cut's flop back its free power-up
-    #   value (abstract -init_value), then pair it with the golden one
-    #   (hls correlation, ISSUES.md 102).
-    # A cut bit whose flop HAS a reset is left alone: its value after reset is not
-    # a power-up value, and pairing the golden bit with it handed the golden flop
+    #   (get_flop_info -data is empty) makes Jasper treat that flop as a constant
+    #   from power-up, though the hardware still powers up free. Give the cut's
+    #   flop back its free power-up value (abstract -init_value), then pair it
+    #   with the golden one (hls correlation, ISSUES.md 102).
+    # Any other cut bit is left alone: whatever value it has after reset is not a
+    # power-up value, and pairing the golden bit with it handed the golden flop
     # the cut's reset value -- the old name-and-width rule proved a cut that
     # replaced a free reset-time value with 0, and an always-1 cut of a flop that
     # golden leaves at its power-up value (toys, 2026-11-24). A bit that is not a
@@ -377,8 +377,8 @@ if {[catch {
             if {[string first $imp_top $b] != 0} { error "imp bit outside $imp_top: $b" }
             set s [string range $b [string length $imp_top] end]
             if {![dict exists $spec_uninit $s]} {
-                if {[catch {get_flop_info -reset_type $s} rt]} { continue }
-                if {[lindex $rt 0 1] ne "none"} { continue }
+                if {[catch {get_flop_info -data $s} data]} { continue }
+                if {[lindex $data 0 1] ne {}} { continue }
                 abstract -init_value $s
                 puts "__PC_INIT_ABSTRACT__:$s"
             }

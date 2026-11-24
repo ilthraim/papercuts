@@ -9,7 +9,7 @@ sqrt registers; runs/cegis_comb_dataset/ISSUES.md 102). The script gives that cu
 flop back its free power-up value (abstract -init_value) and pairs it with the
 golden bit, bit by bit, after the elaborator's rename map and before the proof.
 
-A cut bit whose flop has a reset is never paired. The old rule paired any unmapped
+Any other cut bit (one with a reset, or with logic on its input) is never paired. The old rule paired any unmapped
 golden bit with the cut signal of the same name and width; on toys (2026-11-24,
 spec = cut, imp = golden as in the pipeline) it proved two non-equivalent cuts:
 golden `if (rst) q <= sel ? a : 0` cut to `q <= 0`, and golden `if (en) d <= 1`
@@ -30,13 +30,13 @@ def run():
     assert rule < tcl.index("set res [check_sec -prove"), tcl
     # bit by bit
     assert "get_signal_info -bit_blast $s" in tcl and "get_signal_info -bit_blast $i" in tcl, tcl
-    # a cut bit that is not uninitialized is paired only if its flop has no reset,
+    # a cut bit that is not uninitialized is paired only if its flop's input is a constant,
     # after its power-up value is made free again
-    flop = tcl.index("get_flop_info -reset_type $s")
-    assert flop < tcl.index('if {[lindex $rt 0 1] ne "none"} { continue }') \
+    flop = tcl.index("get_flop_info -data $s")
+    assert flop < tcl.index("if {[lindex $data 0 1] ne {}} { continue }") \
         < tcl.index("abstract -init_value $s") < tcl.index("check_sec -map -init -spec $s -imp $b"), tcl
     # the old name-and-width rule is gone
     assert "get_signal_info -width" not in tcl, tcl
     # The same rule runs in the power-up variant (no reset).
     assert "abstract -init_value $s" in generate_jasper_tcl_script(), tcl
-    return "golden reset_x bits paired only with uninitialized or reset-less cut bits"
+    return "golden reset_x bits paired only with uninitialized or constant-input cut bits"
