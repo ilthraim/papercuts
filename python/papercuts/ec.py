@@ -349,23 +349,43 @@ if {[catch {
     }
     report -summary
     check_sec -interface
-    # A cut that gives an uninitialized flop (or one bit of it) a constant input
-    # makes Jasper treat that flop as a constant from power-up and leave it out of
-    # the reset_x auto-mapping, so the imp's copy starts free and the check fails
-    # on a power-up value. Pair every imp reset_x signal still unmapped with the
-    # spec signal of the same name and width, as auto-mapping does for the rest
-    # (and as CEGIS's power-up model does). One that the spec does not have stays
-    # unmapped: it really is one-sided. (hls correlation, ISSUES.md 102)
+    # Power-up values of flops without a reset are shared between the two sides
+    # (auto-mapping pairs them by name, and CEGIS's power-up model assumes the
+    # same). Two cases slip past auto-mapping and leave a golden (imp) bit
+    # unmapped; this pairs them, bit by bit, and nothing else:
+    # - the cut's (spec) bit is an unmapped reset_x too: pair the two free values.
+    # - a cut that gives an uninitialized flop (or one bit of it) a constant input
+    #   makes Jasper treat that flop as a constant from power-up, though the
+    #   hardware still powers up free. Give the cut's flop back its free power-up
+    #   value (abstract -init_value), then pair it with the golden one
+    #   (hls correlation, ISSUES.md 102).
+    # A cut bit whose flop HAS a reset is left alone: its value after reset is not
+    # a power-up value, and pairing the golden bit with it handed the golden flop
+    # the cut's reset value -- the old name-and-width rule proved a cut that
+    # replaced a free reset-time value with 0, and an always-1 cut of a flop that
+    # golden leaves at its power-up value (toys, 2026-11-24). A bit that is not a
+    # flop, or that the spec does not have, stays unmapped: it is one-sided.
     set imp_top "[check_sec -get_imp_top_instance]."
+    set spec_uninit [dict create]
+    foreach s [check_sec -interface -unmapped -spec -signal_type reset_x] {
+        foreach b [get_signal_info -bit_blast $s] { dict set spec_uninit $b 1 }
+    }
     set init_maps 0
     foreach i [check_sec -interface -unmapped -imp -signal_type reset_x] {
         if {[string first $imp_top $i] != 0} { error "unmapped imp signal outside $imp_top: $i" }
-        set s [string range $i [string length $imp_top] end]
-        if {[catch {get_signal_info -width $s} spec_width]} { continue }
-        if {$spec_width != [get_signal_info -width $i]} { continue }
-        check_sec -map -init -spec $s -imp $i
-        puts "__PC_INIT_MAP__:$s"
-        incr init_maps
+        foreach b [get_signal_info -bit_blast $i] {
+            if {[string first $imp_top $b] != 0} { error "imp bit outside $imp_top: $b" }
+            set s [string range $b [string length $imp_top] end]
+            if {![dict exists $spec_uninit $s]} {
+                if {[catch {get_flop_info -reset_type $s} rt]} { continue }
+                if {[lindex $rt 0 1] ne "none"} { continue }
+                abstract -init_value $s
+                puts "__PC_INIT_ABSTRACT__:$s"
+            }
+            check_sec -map -init -spec $s -imp $b
+            puts "__PC_INIT_MAP__:$s"
+            incr init_maps
+        }
     }
     if {$init_maps} { check_sec -interface }
     # Run proof and check results
