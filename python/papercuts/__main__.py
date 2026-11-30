@@ -571,6 +571,15 @@ async def main():
         "needs. Pass an empty string to emit the muxed copy under the original names.",
     )
     parser.add_argument(
+        "--mux-cuts",
+        metavar="FILE",
+        default=None,
+        help="With -m, mux only a chosen cut set: a JSON file {module: {\"cuts\": [index, ...], "
+        "\"amounts\": {\"index\": bits}}}, indices as cut_info enumerates them, amounts for "
+        "bit-shrink cuts (default 1), as cut_index takes them. A cut-target module left out gets "
+        "no mux. Every other select stays a port that drives nothing (inserted: false).",
+    )
+    parser.add_argument(
         "-j",
         "--max-jobs",
         type=int,
@@ -842,6 +851,8 @@ async def main():
     args = parser.parse_args()
 
     set_verbose(args.verbose)
+    if args.mux_cuts and not args.mux_rewrites:
+        parser.error("--mux-cuts chooses which cuts -m muxes; it needs -m")
 
     # Resolve --only-families into a set (None = all families). Validate names up
     # front so a typo fails fast instead of silently selecting zero cuts.
@@ -1241,6 +1252,22 @@ async def main():
         # 0..N-1 are reserved ports that drive nothing; the manifest reports them
         # as `inserted: false` so no consumer mistakes one for a testable cut.
         mux_inserted: dict[str, set[int]] = {}
+        # --mux-cuts: per module, the cuts to mux and the bit-shrink amounts.
+        chosen: dict[str, tuple[list[int], dict[int, int]]] | None = None
+        if args.mux_cuts:
+            spec = json.load(open(args.mux_cuts))
+            targets = {n for t, n in conc_trees if not is_excluded(n) and is_cut_target(n)}
+            unknown = sorted(set(spec) - targets)
+            if unknown:
+                raise SystemExit(f"--mux-cuts names modules that are not cut targets: {', '.join(unknown)}")
+            chosen = {}
+            for n, entry in spec.items():
+                extra = set(entry) - {"cuts", "amounts"}
+                if extra:
+                    raise SystemExit(f"--mux-cuts {n}: unknown keys {sorted(extra)}")
+                chosen[n] = ([int(i) for i in entry.get("cuts", [])],
+                             {int(i): int(a) for i, a in entry.get("amounts", {}).items()})
+        mux_amounts: dict[str, dict[int, int]] = {}
         n_muxed = 0
         for tree, name in conc_trees:
             # An excluded or non-target module is never cut, so it has no selects to
@@ -1261,9 +1288,12 @@ async def main():
                 symbolicRanges=symbolic_ranges.get(name, {}),
                 shrinkWithIntermediate=args.shrink_with_intermediate,
                 portDirections=child_port_directions(tree, port_directions),
+                allow=None if chosen is None else chosen.get(name, ([], {}))[0],
+                amounts={} if chosen is None else chosen.get(name, ([], {}))[1],
             )
             muxed[name] = rewrite
             mux_inserted[name] = set(inserted)
+            mux_amounts[name] = {} if chosen is None else chosen.get(name, ([], {}))[1]
             n_muxed += 1
 
         # Wire the selects up the hierarchy. A cut belongs to a module DEFINITION,
@@ -1435,6 +1465,7 @@ async def main():
             muxed_files=mux_files,
             golden_files=golden_files,
             inserted=mux_inserted,
+            amounts=mux_amounts,
             forwarded=fwd,
             base_dir=output_dir,
             # the backend registers these; a backend without them leaves both unset

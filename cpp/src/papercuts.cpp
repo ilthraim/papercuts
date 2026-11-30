@@ -410,7 +410,9 @@ std::shared_ptr<SyntaxTree> insertMuxes(const std::shared_ptr<SyntaxTree> tree, 
                                         bool binopsInConditionsOnly,
                                         const std::unordered_map<std::string, std::vector<std::pair<int, int>>>& symbolicRanges,
                                         bool shrinkWithIntermediate, std::vector<size_t>* insertedOut,
-                                        const PortDirections& portDirections) {
+                                        const PortDirections& portDirections,
+                                        const std::optional<std::vector<size_t>>& allow,
+                                        const std::unordered_map<size_t, int>& amounts) {
     std::shared_ptr<SyntaxTree> newTree = tree;
     std::vector<std::shared_ptr<SyntaxTree>> keepAlive;
 
@@ -449,6 +451,32 @@ std::shared_ptr<SyntaxTree> insertMuxes(const std::shared_ptr<SyntaxTree> tree, 
                                " cuts; the select bands and the cut bands have diverged");
     }
 
+    // A chosen cut set, as cutIndex(indices, amounts) takes it. Anything a caller
+    // could mean two ways is an error: an index past the cuts, an amount for a cut
+    // that is not a bit-shrink or not chosen.
+    size_t cuts = static_cast<size_t>(context.muxCount);
+    if (allow) {
+        context.allow.emplace();
+        for (size_t i : *allow) {
+            if (i >= cuts)
+                throw std::out_of_range("insertMuxes: allowed cut " + std::to_string(i) + " of " +
+                                        std::to_string(cuts));
+            context.allow->insert(i);
+        }
+    }
+    for (const auto& [i, amount] : amounts) {
+        if (i < baseBit || i >= baseBit + bands[2])
+            throw std::invalid_argument("insertMuxes: amount for cut " + std::to_string(i) +
+                                        ", which is not a bit-shrink cut");
+        if (!context.allowed(i))
+            throw std::invalid_argument("insertMuxes: amount for cut " + std::to_string(i) +
+                                        ", which is not allowed");
+        if (amount < 1)
+            throw std::invalid_argument("insertMuxes: amount " + std::to_string(amount) + " for cut " +
+                                        std::to_string(i));
+    }
+    context.amounts = amounts;
+
     // Only for the wildcard check below; the band width above is the cutter's.
     auto caseNodes = CaseCollector().getFoundNodes(tree);
 
@@ -466,7 +494,7 @@ std::shared_ptr<SyntaxTree> insertMuxes(const std::shared_ptr<SyntaxTree> tree, 
     if (ternaryMux || ifMux || binopMux || caseMux) {
         ExprMuxer EM;
         EM.initialize(newTree, ternaryMux, baseTernary, ifMux, baseIf, binopMux, baseBinop,
-                      binopsInConditionsOnly, caseMux, baseCase);
+                      binopsInConditionsOnly, caseMux, baseCase, context);
         auto transformed = EM.insertExprMuxes(newTree);
         context.insertedSelects.insert(context.insertedSelects.end(), EM.insertedSelects.begin(),
                                        EM.insertedSelects.end());
@@ -480,8 +508,8 @@ std::shared_ptr<SyntaxTree> insertMuxes(const std::shared_ptr<SyntaxTree> tree, 
     PS.visit(newTree->root());
     if (bitMux) {
         BitMuxer BM(context);
-        BM.initialize(newTree, effectiveRanges, &portDirections);
-        auto transformed = BM.insertBitShrinkMuxes(newTree, baseBit);
+        BM.initialize(newTree, baseBit, effectiveRanges, &portDirections);
+        auto transformed = BM.insertBitShrinkMuxes(newTree);
         keepAlive.push_back(newTree);
         newTree = transformed;
     }
@@ -492,8 +520,8 @@ std::shared_ptr<SyntaxTree> insertMuxes(const std::shared_ptr<SyntaxTree> tree, 
         // fresh one.
         PS.visit(newTree->root());
         ConstForceMuxer CFM(context);
-        CFM.initialize(newTree, &portDirections);
-        auto transformed = CFM.insertConstForceMuxes(newTree, baseConstForce);
+        CFM.initialize(newTree, baseConstForce, &portDirections);
+        auto transformed = CFM.insertConstForceMuxes(newTree);
         keepAlive.push_back(newTree);
         newTree = transformed;
     }
@@ -892,20 +920,19 @@ std::optional<int> literalIndexOf(const ExpressionSyntax* expr) {
 static bool isAssignmentWriteTarget(const SyntaxNode& node, const PortDirections* ports);
 
 // MARK: BitMuxer
-std::shared_ptr<SyntaxTree> BitMuxer::insertBitShrinkMuxes(const std::shared_ptr<SyntaxTree> tree,
-                                                           size_t baseSel) {
+std::shared_ptr<SyntaxTree> BitMuxer::insertBitShrinkMuxes(const std::shared_ptr<SyntaxTree> tree) {
     if (!initialized) {
         throw std::logic_error("BitMuxer must be initialized before insertBitShrinkMuxes");
     }
     initialized = false; // Reset the initialized flag for the next time we want to use this BitMuxer
-    this->baseSel = baseSel;
     return transform(tree);
 }
 
-void BitMuxer::initialize(const std::shared_ptr<SyntaxTree> tree,
+void BitMuxer::initialize(const std::shared_ptr<SyntaxTree> tree, size_t baseSel,
                           const std::unordered_map<std::string, std::vector<std::pair<int, int>>>& symbolicRanges,
                           const PortDirections* ports) {
     this->ports = ports;
+    this->baseSel = baseSel;
     targetsByDecl.clear();
     muxedNames.clear();
 
@@ -922,6 +949,16 @@ void BitMuxer::initialize(const std::shared_ptr<SyntaxTree> tree,
         // muxedNames, though: that set redirects reads onto the companion wire, and
         // redirecting onto a wire no declaration was emitted for produces source
         // that references an undeclared signal.
+        if (!context.allowed(baseSel + i))
+            continue;  // not chosen: reserved, inert, and no companion
+        if (auto a = context.amounts.find(baseSel + i); a != context.amounts.end()) {
+            // The cutter narrows by any amount that leaves a bit; so does the mux.
+            if (a->second >= shrinkNodes[i].width)
+                throw std::invalid_argument("insertMuxes: amount " + std::to_string(a->second) + " for cut " +
+                                            std::to_string(baseSel + i) + " leaves no bit of a " +
+                                            std::to_string(shrinkNodes[i].width) + "-bit dimension");
+            shrinkNodes[i].amount = a->second;
+        }
         if (!canBuildCompanion(shrinkNodes[i]) || !atModuleScope(*shrinkNodes[i].decl) ||
             blocking.contains(std::string(shrinkNodes[i].decl->name.valueText())))
             continue;
@@ -1232,19 +1269,19 @@ std::vector<BitShrinkTarget> BitShrinkCollector::getFoundNodes(
 // keeps: it bails on 0 dims / width<=1). Same type gate as bit-shrink; signing
 // is irrelevant when substituting a constant.
 // MARK: ConstForceMuxer
-std::shared_ptr<SyntaxTree> ConstForceMuxer::insertConstForceMuxes(const std::shared_ptr<SyntaxTree> tree,
-                                                                   size_t baseSel) {
+std::shared_ptr<SyntaxTree> ConstForceMuxer::insertConstForceMuxes(const std::shared_ptr<SyntaxTree> tree) {
     if (!initialized) {
         throw std::logic_error("ConstForceMuxer must be initialized before insertConstForceMuxes");
     }
     initialized = false;
-    this->baseSel = baseSel;
     return transform(tree);
 }
 
-void ConstForceMuxer::initialize(const std::shared_ptr<SyntaxTree> tree, const PortDirections* ports) {
+void ConstForceMuxer::initialize(const std::shared_ptr<SyntaxTree> tree, size_t baseSel,
+                                 const PortDirections* ports) {
     this->ports = ports;
-    ordinalByDecl.clear();
+    this->baseSel = baseSel;
+    selsByDecl.clear();
     muxedNames.clear();
 
     ConstForceCollector collector;
@@ -1254,7 +1291,14 @@ void ConstForceMuxer::initialize(const std::shared_ptr<SyntaxTree> tree, const P
     for (size_t i = 0; i < found.size(); ++i) {
         if (blocking.contains(std::string(found[i]->name.valueText())) || !atModuleScope(*found[i]))
             continue;  // reserved, inert
-        ordinalByDecl[found[i]] = i;
+        std::optional<size_t> s0 = baseSel + 2 * i, s1 = baseSel + 2 * i + 1;
+        if (!context.allowed(*s0))
+            s0.reset();
+        if (!context.allowed(*s1))
+            s1.reset();
+        if (!s0 && !s1)
+            continue;  // neither polarity chosen: no companion, reads stay on the signal
+        selsByDecl[found[i]] = {s0, s1};
         muxedNames.insert(std::string(found[i]->name.valueText()));
     }
 
@@ -1269,23 +1313,28 @@ void ConstForceMuxer::muxDeclaration(const SyntaxNode& node,
         trivia += t.getRawText();
 
     for (const auto* d : declarators) {
-        auto it = ordinalByDecl.find(d);
-        if (it == ordinalByDecl.end())
+        auto it = selsByDecl.find(d);
+        if (it == selsByDecl.end())
             continue;
 
         std::string name(d->name.valueText());
         std::string newName = name + "_papercuts";
-        std::string sel0 = "pc_sel" + std::to_string(baseSel + 2 * it->second);
-        std::string sel1 = "pc_sel" + std::to_string(baseSel + 2 * it->second + 1);
-        context.insertedSelects.push_back(baseSel + 2 * it->second);
-        context.insertedSelects.push_back(baseSel + 2 * it->second + 1);
+        auto [s0, s1] = it->second;
+        // Force-1 is checked first so the two selects can never disagree; with both
+        // low the signal passes through untouched. A select not chosen is left out.
+        std::string value = name;
+        if (s0) {
+            value = "pc_sel" + std::to_string(*s0) + " ? 1'b0 : " + value;
+            context.insertedSelects.push_back(*s0);
+        }
+        if (s1) {
+            value = "pc_sel" + std::to_string(*s1) + " ? 1'b1 : " + (s0 ? "(" + value + ")" : value);
+            context.insertedSelects.push_back(*s1);
+        }
 
         insertAfter(node, parse(trivia + shape.typeHead + " " +
                                 buildPackedRanges(*shape.dims, {}) + " " + newName + ";"));
-        // Force-1 is checked first so the two selects can never disagree; with both
-        // low the signal passes through untouched.
-        insertAfter(node, parse(trivia + "assign " + newName + " = " + sel1 + " ? 1'b1 : (" + sel0 +
-                                " ? 1'b0 : " + name + ");"));
+        insertAfter(node, parse(trivia + "assign " + newName + " = " + value + ";"));
     }
 }
 
@@ -1379,7 +1428,9 @@ static constexpr size_t kBinopNestLimit = 10;
 void ExprMuxer::initialize(const std::shared_ptr<SyntaxTree> tree, bool ternaryMux,
                            size_t baseTernary, bool ifMux, size_t baseIf, bool binopMux,
                            size_t baseBinop, bool binopsInConditionsOnly, bool caseMux,
-                           size_t baseCase) {
+                           size_t baseCase, const MuxContext& context) {
+    // A select that is not allowed is absent; a target with none left gets no mux.
+    auto pick = [&](size_t sel) { return context.allowed(sel) ? std::optional<size_t>(sel) : std::nullopt; };
     ternarySel.clear();
     ifSel.clear();
     binopSel.clear();
@@ -1389,14 +1440,20 @@ void ExprMuxer::initialize(const std::shared_ptr<SyntaxTree> tree, bool ternaryM
     if (ternaryMux) {
         TernaryCollector TC;
         auto nodes = TC.getFoundNodes(tree);
-        for (size_t i = 0; i < nodes.size(); ++i)
-            ternarySel[nodes[i]] = baseTernary + 2 * i;
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            SelPair p{pick(baseTernary + 2 * i), pick(baseTernary + 2 * i + 1)};
+            if (p.first || p.second)
+                ternarySel[nodes[i]] = p;
+        }
     }
     if (ifMux) {
         IfCollector IC;
         auto nodes = IC.getFoundNodes(tree);
-        for (size_t i = 0; i < nodes.size(); ++i)
-            ifSel[nodes[i]] = baseIf + 2 * i;
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            SelPair p{pick(baseIf + 2 * i), pick(baseIf + 2 * i + 1)};
+            if (p.first || p.second)
+                ifSel[nodes[i]] = p;
+        }
     }
     if (binopMux) {
         // The collector emits keep-left then, unless this is a shift, keep-right for
@@ -1406,10 +1463,13 @@ void ExprMuxer::initialize(const std::shared_ptr<SyntaxTree> tree, bool ternaryM
         for (size_t i = 0; i < found.size(); ++i) {
             const auto& [node, keepLeft] = found[i];
             if (keepLeft)
-                binopSel[node] = {baseBinop + i, std::nullopt};
+                binopSel[node] = {pick(baseBinop + i), std::nullopt};
             else
-                binopSel[node].second = baseBinop + i;
+                binopSel[node].second = pick(baseBinop + i);
         }
+        // Only muxed binops repeat their operands, so only they count toward the
+        // nesting limit below.
+        std::erase_if(binopSel, [](const auto& e) { return !e.second.first && !e.second.second; });
         // A binop mux repeats both operands (`sel ? L : (sel2 ? R : L op R)`), so
         // muxing every level of a nested chain doubles it per level: a 25-deep
         // `|` chain in an HLS if-condition grew past 300 GB (hls gemm, jacobi_1d;
@@ -1439,32 +1499,37 @@ void ExprMuxer::initialize(const std::shared_ptr<SyntaxTree> tree, bool ternaryM
     if (caseMux) {
         CaseCollector CC;
         auto found = CC.getFoundNodes(tree);
+        // A case with no allowed item is left a case: it is not rewritten to a chain.
         for (size_t i = 0; i < found.size(); ++i)
-            caseSel[found[i].first][found[i].second] = baseCase + i;
+            if (auto sel = pick(baseCase + i))
+                caseSel[found[i].first][found[i].second] = *sel;
     }
 
     initialized = true;
 }
 
-ExpressionSyntax& ExprMuxer::muxPredicate(const ConditionalPredicateSyntax& pred, size_t sel) {
-    std::string sel0 = "pc_sel" + std::to_string(sel);
-    std::string sel1 = "pc_sel" + std::to_string(sel + 1);
-
+ExpressionSyntax& ExprMuxer::muxPredicate(const ConditionalPredicateSyntax& pred, const SelPair& sels) {
     // The original predicate expression is reused as a node, so a mux nested inside
     // it still resolves when the tree is cloned. Logical operators, not bitwise: a
     // condition is true when ANY bit is set, and `!sel0 & (cond)` with a multi-bit
     // cond kept only bit 0 (`if (tx_bits_remaining)` false at 4; opencores osdvu).
-    auto& inner = makeBinary(SyntaxKind::LogicalAndExpression, makeNot(makeIdentExpr(sel0)),
-                             TokenKind::DoubleAnd, "&&", makeParen(*pred.conditions[0]->expr, true));
-    return makeParen(makeBinary(SyntaxKind::LogicalOrExpression, makeIdentExpr(sel1), TokenKind::DoubleOr,
-                                "||", makeParen(inner, true)));
+    ExpressionSyntax* value = &makeParen(*pred.conditions[0]->expr, true);
+    if (sels.first)
+        value = &makeBinary(SyntaxKind::LogicalAndExpression,
+                            makeNot(makeIdentExpr("pc_sel" + std::to_string(*sels.first))),
+                            TokenKind::DoubleAnd, "&&", *value);
+    if (sels.second)
+        value = &makeBinary(SyntaxKind::LogicalOrExpression, makeIdentExpr("pc_sel" + std::to_string(*sels.second)),
+                            TokenKind::DoubleOr, "||", sels.first ? makeParen(*value, true) : *value);
+    return makeParen(*value);
 }
 
 void ExprMuxer::handle(const ConditionalExpressionSyntax& node) {
     if (auto it = ternarySel.find(&node); it != ternarySel.end()) {
         replace(*node.predicate, makeConditionalPredicate(muxPredicate(*node.predicate, it->second)));
-        insertedSelects.push_back(it->second);
-        insertedSelects.push_back(it->second + 1);
+        for (auto sel : {it->second.first, it->second.second})
+            if (sel)
+                insertedSelects.push_back(*sel);
     }
     visitDefault(node);
 }
@@ -1472,8 +1537,9 @@ void ExprMuxer::handle(const ConditionalExpressionSyntax& node) {
 void ExprMuxer::handle(const ConditionalStatementSyntax& node) {
     if (auto it = ifSel.find(&node); it != ifSel.end()) {
         replace(*node.predicate, makeConditionalPredicate(muxPredicate(*node.predicate, it->second)));
-        insertedSelects.push_back(it->second);
-        insertedSelects.push_back(it->second + 1);
+        for (auto sel : {it->second.first, it->second.second})
+            if (sel)
+                insertedSelects.push_back(*sel);
     }
     visitDefault(node);
 }
@@ -1570,17 +1636,20 @@ void ExprMuxer::handle(const BinaryExpressionSyntax& node) {
         // cuts means.
         auto& original = makeParen(makeBinary(node.kind, *node.left, node.operatorToken, *node.right));
 
-        // Innermost first: keep-right when its select is set, else the original.
+        // Innermost first: keep-right when its select is set, else the original;
+        // then keep-left outermost. A select that is not allowed is left out.
         ExpressionSyntax* value = &original;
-        if (selR)
+        if (selR) {
             value = &makeParen(makeTernary(makeIdentExpr("pc_sel" + std::to_string(*selR)),
                                            makeParen(*node.right, true), original));
-        auto& muxed = makeParen(makeTernary(makeIdentExpr("pc_sel" + std::to_string(selL)),
-                                            makeParen(*node.left, true), *value));
-        replace(node, muxed);
-        insertedSelects.push_back(selL);
-        if (selR)
             insertedSelects.push_back(*selR);
+        }
+        if (selL) {
+            value = &makeParen(makeTernary(makeIdentExpr("pc_sel" + std::to_string(*selL)),
+                                           makeParen(*node.left, true), *value));
+            insertedSelects.push_back(*selL);
+        }
+        replace(node, *value);
     }
     // Descend regardless: nested replacements are registered here and resolved into
     // the reused operands when the tree is cloned.

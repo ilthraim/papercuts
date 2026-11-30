@@ -45,6 +45,14 @@ struct MuxContext {
     // `inserted: false`, so a consumer never mistakes an inert select for a cut
     // that was actually exercised.
     std::vector<size_t> insertedSelects;
+    // The selects to emit a control for; nullopt means every one. Like a disabled
+    // family, the rest stay reserved and inert (invariant 8), so a caller can mux
+    // exactly a chosen cut set -- the source then holds no mux for any other cut.
+    std::optional<std::unordered_set<size_t>> allow;
+    // Bit-shrink select -> the bits its mux drops off the high end (default 1):
+    // the same per-index amounts Papercutter::cutIndex takes.
+    std::unordered_map<size_t, int> amounts;
+    bool allowed(size_t sel) const { return !allow || allow->contains(sel); }
 };
 
 class ASTPrinter : public SyntaxVisitor<ASTPrinter> {
@@ -185,7 +193,11 @@ std::shared_ptr<SyntaxTree> insertMuxes(
     bool binopMux = false, bool constForceMux = false, bool binopsInConditionsOnly = false,
     const std::unordered_map<std::string, std::vector<std::pair<int, int>>>& symbolicRanges = {},
     bool shrinkWithIntermediate = false, std::vector<size_t>* insertedOut = nullptr,
-    const PortDirections& portDirections = {});
+    const PortDirections& portDirections = {},
+    // Mux only these cut indices (nullopt: all), each bit-shrink one by `amounts`
+    // bits (default 1), as cutIndex(indices, amounts) cuts them. See MuxContext.
+    const std::optional<std::vector<size_t>>& allow = std::nullopt,
+    const std::unordered_map<size_t, int>& amounts = {});
 
 std::shared_ptr<SyntaxTree> renameModule(const std::shared_ptr<SyntaxTree> tree, std::string newName);
 
@@ -392,8 +404,10 @@ private:
                         const DeclShape& shape);
 public:
     BitMuxer(MuxContext& context) : context(context) {}
-    std::shared_ptr<SyntaxTree> insertBitShrinkMuxes(const std::shared_ptr<SyntaxTree>, size_t baseSel);
-    void initialize(const std::shared_ptr<SyntaxTree>,
+    std::shared_ptr<SyntaxTree> insertBitShrinkMuxes(const std::shared_ptr<SyntaxTree>);
+    // `baseSel` is the select of the first bit-shrink cut; the context's allow-list
+    // and amounts are applied here, since they decide which targets get a companion.
+    void initialize(const std::shared_ptr<SyntaxTree>, size_t baseSel,
                     const std::unordered_map<std::string, std::vector<std::pair<int, int>>>& symbolicRanges = {},
                     const PortDirections* ports = nullptr);
     void handle(const DataDeclarationSyntax& node);
@@ -468,12 +482,13 @@ public:
 class ExprMuxer : public PapercutsRewriter<ExprMuxer> {
 private:
     bool initialized = false;
-    // Node -> the first of its selects; the second (where a family has two) is +1.
-    std::unordered_map<const ConditionalExpressionSyntax*, size_t> ternarySel;
-    std::unordered_map<const ConditionalStatementSyntax*, size_t> ifSel;
+    // Node -> (keep-false select, keep-true select), each absent when not allowed.
+    using SelPair = std::pair<std::optional<size_t>, std::optional<size_t>>;
+    std::unordered_map<const ConditionalExpressionSyntax*, SelPair> ternarySel;
+    std::unordered_map<const ConditionalStatementSyntax*, SelPair> ifSel;
     // Binop -> (keep-left select, keep-right select). Shifts collect keep-left only,
-    // so the second is absent for those.
-    std::unordered_map<const BinaryExpressionSyntax*, std::pair<size_t, std::optional<size_t>>> binopSel;
+    // so the second is absent for those; either is absent when not allowed.
+    std::unordered_map<const BinaryExpressionSyntax*, SelPair> binopSel;
     // Binop targets left without a mux (their selects stay reserved, inert): too
     // many other binop targets inside their operands. See kBinopNestLimit.
     std::unordered_set<const BinaryExpressionSyntax*> binopTooDeep;
@@ -481,10 +496,10 @@ private:
     // never prunable and so never appears here.
     std::unordered_map<const CaseStatementSyntax*, std::unordered_map<size_t, size_t>> caseSel;
 
-    // Replacement predicate for a ternary or an `if`: sel1 | (!sel0 & (<pred>)).
+    // Replacement predicate for a ternary or an `if`: sel1 || (!sel0 && (<pred>)).
     // sel0 forces the false branch, sel1 the true branch -- matching the even/odd
-    // cut order for both families.
-    ExpressionSyntax& muxPredicate(const ConditionalPredicateSyntax& pred, size_t sel);
+    // cut order for both families. An absent select is left out of the predicate.
+    ExpressionSyntax& muxPredicate(const ConditionalPredicateSyntax& pred, const SelPair& sels);
 
 public:
     ExprMuxer() = default;
@@ -495,7 +510,8 @@ public:
     std::vector<size_t> insertedSelects;
     void initialize(const std::shared_ptr<SyntaxTree>, bool ternaryMux, size_t baseTernary,
                     bool ifMux, size_t baseIf, bool binopMux, size_t baseBinop,
-                    bool binopsInConditionsOnly, bool caseMux, size_t baseCase);
+                    bool binopsInConditionsOnly, bool caseMux, size_t baseCase,
+                    const MuxContext& context = MuxContext{});
     void handle(const ConditionalExpressionSyntax& node);
     void handle(const ConditionalStatementSyntax& node);
     void handle(const BinaryExpressionSyntax& node);
@@ -625,7 +641,8 @@ private:
     MuxContext& context;
     // The 1-bit scalars Papercutter enumerates as const-force cuts, in cut order.
     // Keyed by pointer, so initialize() must run on the tree being transformed.
-    std::unordered_map<const DeclaratorSyntax*, size_t> ordinalByDecl;
+    // Declarator -> its allowed (force-0, force-1) selects; at least one is present.
+    std::unordered_map<const DeclaratorSyntax*, std::pair<std::optional<size_t>, std::optional<size_t>>> selsByDecl;
     size_t declCount = 0;
     // Names that got a companion signal, for redirecting reads onto it.
     std::unordered_set<std::string> muxedNames;
@@ -638,8 +655,8 @@ private:
                         const DeclShape& shape);
 public:
     ConstForceMuxer(MuxContext& context) : context(context) {}
-    std::shared_ptr<SyntaxTree> insertConstForceMuxes(const std::shared_ptr<SyntaxTree>, size_t baseSel);
-    void initialize(const std::shared_ptr<SyntaxTree>, const PortDirections* ports = nullptr);
+    std::shared_ptr<SyntaxTree> insertConstForceMuxes(const std::shared_ptr<SyntaxTree>);
+    void initialize(const std::shared_ptr<SyntaxTree>, size_t baseSel, const PortDirections* ports = nullptr);
     void handle(const DataDeclarationSyntax& node);
     void handle(const NetDeclarationSyntax& node);
     void handle(const IdentifierNameSyntax& node);

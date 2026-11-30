@@ -20,6 +20,7 @@ Shape (version 2), paths relative to the manifest's own directory:
          "golden_file": "...", "muxed_file": "...",
          "cuts": [{"index": 0, "type": "ternary(keep-false)", "line": 12,
                    "port": "pc_sel0", "inserted": true}, ...],
+                  (an inserted bitshrink cut also has "amount": the bits its mux drops)
          "exclusive": [[0, 1]],
          "forwarded": [{"port": "pc_sel_<child>_<i>", "module": "<child>", "index": i}]}}}
 
@@ -39,7 +40,8 @@ taking a list of clocks for one.
 indices stay aligned) but drives nothing: a family turned off with
 --only-families, or a target its muxer cannot build such as a parameterized
 bit-shrink. Such a cut was never exercised by the muxed design, and a consumer
-must not treat it as proven.
+must not treat it as proven. Under --mux-cuts every cut outside the chosen set is
+inert in the same way: the muxed design then varies exactly that set.
 """
 
 from __future__ import annotations
@@ -58,7 +60,8 @@ READABLE_VERSIONS = (1, 2)
 def build_manifest(*, mode: str, top: str, suffix: str, modules, muxed_names: dict[str, str],
                    muxed_files: dict[str, str], golden_files: dict[str, str],
                    inserted: dict[str, set[int]], forwarded: dict[str, list[tuple[str, int]]],
-                   base_dir: str, clock: list[str] | None = None, reset: str | None = None) -> dict:
+                   base_dir: str, clock: list[str] | None = None, reset: str | None = None,
+                   amounts: dict[str, dict[int, int]] | None = None) -> dict:
     """`modules` is the pipeline's ModuleCuts list; only those that were muxed appear."""
     def rel(p):
         return os.path.relpath(p, base_dir)
@@ -68,9 +71,13 @@ def build_manifest(*, mode: str, top: str, suffix: str, modules, muxed_names: di
         if mod.name not in muxed_files:
             continue  # excluded or not a cut target: never muxed, never cut
         ins = inserted.get(mod.name, set())
+        amt = (amounts or {}).get(mod.name, {})
         cuts = [{"index": i, "type": ctype, "line": line,
                  "port": f"pc_sel{i}", "inserted": i in ins}
                 for i, (ctype, line) in enumerate(mod.cut_infos)]
+        for c in cuts:
+            if c["inserted"] and c["type"] == "bitshrink":
+                c["amount"] = amt.get(c["index"], 1)  # bits the mux drops (--mux-cuts)
         exclusive = [list(p) for p in (mod.pc.cut_pairs() if mod.pc is not None else [])]
         fwd = [{"port": f"pc_sel_{child}_{idx}", "module": child, "index": idx}
                for child, idx in forwarded.get(mod.name, [])]

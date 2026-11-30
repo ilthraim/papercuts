@@ -1,5 +1,6 @@
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/map.h>
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/string.h>
@@ -44,10 +45,11 @@ NB_MODULE(pypercuts, m) {
         [](const std::shared_ptr<slang::syntax::SyntaxTree> tree, bool bitMux, bool ternaryMux, bool ifMux,
            bool caseMux, bool binopMux, bool constForceMux, bool binopsInConditionsOnly,
            const std::unordered_map<std::string, std::vector<std::pair<int, int>>>& symbolicRanges,
-           bool shrinkWithIntermediate, const papercuts::PortDirections& portDirections) {
+           bool shrinkWithIntermediate, const papercuts::PortDirections& portDirections,
+           const std::optional<std::vector<size_t>>& allow, const std::unordered_map<size_t, int>& amounts) {
             return standalone(papercuts::insertMuxes(tree, bitMux, ternaryMux, ifMux, caseMux, binopMux,
                                                      constForceMux, binopsInConditionsOnly, symbolicRanges,
-                                                     shrinkWithIntermediate, nullptr, portDirections));
+                                                     shrinkWithIntermediate, nullptr, portDirections, allow, amounts));
         },
         nb::arg("tree"),
         nb::arg("bitMux") = false,
@@ -60,20 +62,26 @@ NB_MODULE(pypercuts, m) {
         nb::arg("symbolicRanges") = std::unordered_map<std::string, std::vector<std::pair<int, int>>>{},
         nb::arg("shrinkWithIntermediate") = false,
         nb::arg("portDirections") = papercuts::PortDirections{},
+        nb::arg("allow") = nb::none(),
+        nb::arg("amounts") = std::unordered_map<size_t, int>{},
         "Insert muxes into a SyntaxTree. `symbolicRanges` must be the same map the "
         "Papercutter for this module was given, or the bit-shrink band's width differs "
-        "between enumeration and insertion and every later select shifts off its cut index."
+        "between enumeration and insertion and every later select shifts off its cut index. "
+        "`allow` muxes only those cut indices (None: all); every other select stays a port that drives "
+        "nothing. `amounts` gives a bit-shrink cut's mux its drop width (default 1), as cut_index takes it."
     );
 
     m.def("insert_muxes_report",
         [](const std::shared_ptr<slang::syntax::SyntaxTree> tree, bool bitMux, bool ternaryMux, bool ifMux,
            bool caseMux, bool binopMux, bool constForceMux, bool binopsInConditionsOnly,
            const std::unordered_map<std::string, std::vector<std::pair<int, int>>>& symbolicRanges,
-           bool shrinkWithIntermediate, const papercuts::PortDirections& portDirections) {
+           bool shrinkWithIntermediate, const papercuts::PortDirections& portDirections,
+           const std::optional<std::vector<size_t>>& allow, const std::unordered_map<size_t, int>& amounts) {
             std::vector<size_t> inserted;
             auto tr = papercuts::insertMuxes(tree, bitMux, ternaryMux, ifMux, caseMux, binopMux,
                                              constForceMux, binopsInConditionsOnly, symbolicRanges,
-                                             shrinkWithIntermediate, &inserted, portDirections);
+                                             shrinkWithIntermediate, &inserted, portDirections, allow,
+                                             amounts);
             return nb::make_tuple(standalone(tr), inserted);
         },
         nb::arg("tree"),
@@ -87,6 +95,8 @@ NB_MODULE(pypercuts, m) {
         nb::arg("symbolicRanges") = std::unordered_map<std::string, std::vector<std::pair<int, int>>>{},
         nb::arg("shrinkWithIntermediate") = false,
         nb::arg("portDirections") = papercuts::PortDirections{},
+        nb::arg("allow") = nb::none(),
+        nb::arg("amounts") = std::unordered_map<size_t, int>{},
         "insert_muxes, plus the sorted select numbers a control was actually emitted for. "
         "Every index below the port count is reserved; the ones missing here drive nothing."
     );
