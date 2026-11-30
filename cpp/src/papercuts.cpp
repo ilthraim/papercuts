@@ -988,6 +988,24 @@ void walkSyntax(const SyntaxNode& n, F&& f) {
             walkSyntax(*ch, f);
 }
 
+// Whether `n` is in a loop's header or condition: a `for` loop's initializers,
+// stop expression or steps, or the expression of a while/repeat/do-while.
+bool inLoopControl(const SyntaxNode& n) {
+    const SyntaxNode* cur = &n;
+    for (const SyntaxNode* p = n.parent; p; cur = p, p = p->parent) {
+        if (p->kind == SyntaxKind::ForLoopStatement &&
+            cur != static_cast<const SyntaxNode*>(p->as<ForLoopStatementSyntax>().statement))
+            return true;
+        if (p->kind == SyntaxKind::LoopStatement &&
+            cur == static_cast<const SyntaxNode*>(p->as<LoopStatementSyntax>().expr))
+            return true;
+        if (p->kind == SyntaxKind::DoWhileStatement &&
+            cur == static_cast<const SyntaxNode*>(p->as<DoWhileStatementSyntax>().expr))
+            return true;
+    }
+    return false;
+}
+
 bool insideOf(const SyntaxNode& n, const SyntaxNode* scope) {
     for (const SyntaxNode* p = &n; p; p = p->parent)
         if (p == scope)
@@ -1127,24 +1145,6 @@ void BitMuxer::planReadSites(const std::shared_ptr<SyntaxTree>& tree,
                 return true;
         return false;
     };
-    // A loop's header or condition: with the read muxed, the iteration count would
-    // depend on a select, and the loop could no longer be unrolled at elaboration
-    // (Jasper VERI-2568 on opencores ahb_arbiter's `for (j = 9; j >= 1; j = j - 1)`).
-    auto inLoopControl = [](const SyntaxNode& n) {
-        const SyntaxNode* cur = &n;
-        for (const SyntaxNode* p = n.parent; p; cur = p, p = p->parent) {
-            if (p->kind == SyntaxKind::ForLoopStatement &&
-                cur != static_cast<const SyntaxNode*>(p->as<ForLoopStatementSyntax>().statement))
-                return true;
-            if (p->kind == SyntaxKind::LoopStatement &&
-                cur == static_cast<const SyntaxNode*>(p->as<LoopStatementSyntax>().expr))
-                return true;
-            if (p->kind == SyntaxKind::DoWhileStatement &&
-                cur == static_cast<const SyntaxNode*>(p->as<DoWhileStatementSyntax>().expr))
-                return true;
-        }
-        return false;
-    };
     // Names read inside selector expressions must not be read-site targets: the
     // whole select is replaced as text, so a read inside it would not be.
     auto selectorsRead = [&](const IdentifierSelectNameSyntax& n) {
@@ -1193,7 +1193,12 @@ void BitMuxer::planReadSites(const std::shared_ptr<SyntaxTree>& tree,
                 site.ok = false;  // ++/--: read and written in one
             return;               // a sensitivity entry stays as written
         }
-        if (inBlockingLhs(n) || inLoopControl(n)) {
+        // A loop variable is never a bit-shrink target (BitShrinkCollector::loopVars),
+        // so a muxed read in a loop header or condition means the two disagree.
+        if (inLoopControl(n))
+            throw std::logic_error("insertMuxes: bit-shrink target " + std::string(id.valueText()) +
+                                   " is read in a loop header or condition; loop variables are not targets");
+        if (inBlockingLhs(n)) {
             site.ok = false;
             return;
         }
@@ -1468,20 +1473,32 @@ void BitShrinker::handle(const SyntaxNode& node) {
 void BitShrinkCollector::handle(const ModuleDeclarationSyntax& node) {
     // Scope the non-ANSI port names to this module (nested modules get their own).
     auto saved = std::move(nonAnsiPorts);
+    auto savedLoops = std::move(loopVars);
     nonAnsiPorts.clear();
+    loopVars.clear();
     for (const auto* member : node.members) {
         if (auto* port = member->as_if<PortDeclarationSyntax>()) {
             for (const auto* d : port->declarators)
                 nonAnsiPorts.emplace(d->name.valueText());
         }
     }
+    walkSyntax(node, [&](const SyntaxNode& n) {
+        if (n.kind == SyntaxKind::IdentifierName && inLoopControl(n))
+            loopVars.emplace(n.as<IdentifierNameSyntax>().identifier.valueText());
+        else if (n.kind == SyntaxKind::IdentifierSelectName && inLoopControl(n))
+            loopVars.emplace(n.as<IdentifierSelectNameSyntax>().identifier.valueText());
+    });
     visitDefault(node);
     nonAnsiPorts = std::move(saved);
+    loopVars = std::move(savedLoops);
 }
 
 void BitShrinkCollector::handle(const DeclaratorSyntax& node) {
     // The data/net redeclaration of a non-ANSI port; see nonAnsiPorts.
     if (nonAnsiPorts.contains(std::string(node.name.valueText())))
+        return;
+    // A loop variable; see loopVars.
+    if (loopVars.contains(std::string(node.name.valueText())))
         return;
     // Pull the shared type off the declarator's parent. logic/reg/bit live in a
     // DataDeclarationSyntax; wire/tri/... live in a NetDeclarationSyntax.

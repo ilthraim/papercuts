@@ -469,6 +469,13 @@ private:
     // the port line has no range, silently narrows the port. Ports are not cut
     // targets -- ANSI ones never reach this collector -- so these are skipped too.
     std::unordered_set<std::string> nonAnsiPorts;
+    // Names the enclosing module reads in a `for` header or a `while`/`repeat`/
+    // `do-while` condition. A loop is unrolled at elaboration, so its variable is a
+    // constant in every copy, not hardware: narrowing it saves nothing and can
+    // only change the iteration count. Muxed, the count would depend on a select
+    // and the loop could not be unrolled at all (Jasper VERI-2568, opencores
+    // ahb_arbiter). So a loop variable is never a bit-shrink target, in either mode.
+    std::unordered_set<std::string> loopVars;
 public:
     // Signed declarations, nets and multi-packed-dim vectors are all shrinkable by
     // both strategies -- narrow-in-place rebuilds the range, and the intermediate

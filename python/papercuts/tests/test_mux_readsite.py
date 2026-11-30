@@ -12,9 +12,11 @@ are left alone (mux invariant 9; subset-closure runs hit all three).
 Here every bit-shrink target of such a design is muxed on its own at two
 amounts, and yosys proves the muxed design with its select high equal to the
 narrow cut, and with it low equal to the original. A read that cannot be
-written that way leaves the target inert instead of muxed wrongly. That includes a
-loop's header or condition: muxed, the iteration count would depend on a select
-and the loop could not be unrolled (Jasper VERI-2568, opencores ahb_arbiter).
+written that way leaves the target inert instead of muxed wrongly. A loop variable
+(read in a for header or a while/repeat/do-while condition) is not a bit-shrink
+target at all, in the cutter or the muxer: unrolled at elaboration it is no
+hardware, and muxed its iteration count would depend on a select, which Jasper
+cannot unroll (VERI-2568, opencores ahb_arbiter).
 A read inside another signal's index (`b[cnt[7:5]]`) is muxed like any other.
 """
 
@@ -125,15 +127,29 @@ def run():
     arr = next(i for i in shrinks if names[i] == "arr")
     for src, i, why in ((SRC.replace("y = cnt;", "y = cnt[k];"), cnt, "variable packed select"),
                         (SRC.replace("if (c) cnt = cnt + b;", "if (c) cnt += b;"), cnt, "compound assignment"),
-                        (SRC.replace("assign w = arr[k];", "assign w = arr[k][a[2:0]];"), arr, "variable packed select of an element"),
-                        (SRC.replace("y = cnt;", "y = 8'd0; for (cnt = 0; cnt < 8'd4; cnt = cnt + 1) y = y + a;"),
-                         cnt, "loop control")):
+                        (SRC.replace("assign w = arr[k];", "assign w = arr[k][a[2:0]];"), arr, "variable packed select of an element")):
         t, inserted = insert_muxes_report(SyntaxTree.fromText(src), True, False, False, allow=[i], amounts={i: 1})
         assert inserted == [], (why, inserted, print_tree(t))
         assert f"pc_sel{i}" not in print_tree(t).split(");", 1)[1], (why, print_tree(t))
 
+    # a loop variable is not a bit-shrink target at all, in the cutter or the muxer:
+    # unrolled at elaboration it is no hardware, and narrowed or muxed it changes
+    # (or makes select-dependent) the iteration count
+    for loop in ("for (cnt = 0; cnt < 8'd4; cnt = cnt + 1) y = y + a;",
+                 "cnt = 0; while (cnt < 8'd4) begin y = y + a; cnt = cnt + 1; end",
+                 "cnt = 0; repeat (cnt + 2) y = y + a;"):
+        lsrc = SRC.replace("y = cnt;", "y = 8'd0; " + loop)
+        lpc = Papercutter(SyntaxTree.fromText(lsrc))
+        lshr = [i for i, (k, _) in enumerate(lpc.cut_info()) if k == "bitshrink"]
+        assert len(lshr) == len(shrinks) - 1, (loop, lpc.cut_info())
+        assert all("logic [7:0] cnt;" in lpc.cut_index_text([i], {}) for i in lshr), loop
+        t, ins = insert_muxes_report(SyntaxTree.fromText(lsrc), True, False, False)  # every target muxed
+        assert sorted(ins) == lshr, (loop, ins, lshr)
+        body = print_tree(t).split(");", 1)[1]
+        assert "cnt_papercuts" not in body and not re.search(r"\? \S+ : cnt\[", body), body  # no cnt read muxed
+
     print(f"  test_mux_readsite: OK (blocking-written, function-local and unpacked shrinks muxed at each read; "
-          f"{proved} yosys proofs of muxed == narrow cut (on) / original (off); unexpressible reads leave it inert)")
+          f"{proved} yosys proofs of muxed == narrow cut (on) / original (off); unexpressible reads leave it inert; loop variables are not targets)")
 
 
 if __name__ == "__main__":
