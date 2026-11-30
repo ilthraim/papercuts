@@ -1,11 +1,12 @@
-"""Bit-shrink muxing on an unpacked array leaves the select inert.
+"""Bit-shrink muxing on an unpacked array muxes each element read; it builds no companion.
 
 The bit-shrink cut narrows `reg [31:0] mem [0:63]` to `[30:0]`, which is fine as
-a source cut. A mux would need a companion per element; the packed-only
+a source cut. A companion would be needed per element; the packed-only
 companion read `mem[31]` as a bit of one vector, which is an element select of
-the array, and the muxed source failed to compile (opencores cr_div). The select
-must stay reserved (indices aligned, mux invariant 8) but drive nothing, and the
-muxed source must compile.
+the array, and the muxed source failed to compile (opencores cr_div). So the
+array gets no companion: each element read is rewritten to the element's
+companion value instead (BitMuxer read sites; test_mux_readsite.py proves the
+meaning), and the muxed source must compile.
 """
 
 import re
@@ -35,13 +36,13 @@ def run():
                                          binopMux=True, constForceMux=True)
     text = print_tree(tree)
     assert "mem_papercuts" not in text, text
-    assert "v_papercuts" in text, text  # a plain vector is still muxed
-    inert = [i for i in bitshrink if i not in set(inserted)]
-    assert len(inert) == 1, (bitshrink, sorted(inserted))
-    assert re.search(rf"\bpc_sel{inert[0]}\b", text.split(");", 1)[0]), "reserved select must still be a port"
+    assert "v_papercuts" in text, text  # a plain vector still gets a companion
+    assert set(bitshrink) <= set(inserted), (bitshrink, sorted(inserted))
+    assert re.search(r"assign q = \{\(pc_sel\d+ \? 1'b0 : mem\[a\]\[31", text), text  # the element read
+    assert "mem[a] <= d" in text, text  # the write is left alone
     comp = build_compilation_from([SyntaxTree.fromText(text)])
     assert not report_diagnostics(comp), text
-    print("test_mux_unpacked: OK (array bit-shrink select reserved and inert; muxed source compiles)")
+    print("test_mux_unpacked: OK (array bit-shrink muxed at each element read, no companion; muxed source compiles)")
 
 
 if __name__ == "__main__":

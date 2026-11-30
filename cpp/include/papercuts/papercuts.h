@@ -402,6 +402,21 @@ private:
 
     void muxDeclaration(const SyntaxNode& node, const SeparatedSyntaxList<DeclaratorSyntax>& declarators,
                         const DeclShape& shape);
+    // Read-site muxing, for a chosen target the companion cannot carry: one written
+    // by a blocking assignment in a procedure (a read later in the block sees the
+    // new value, a continuous companion would not), one declared inside a function
+    // or block (no module-scope place for the companion), or an unpacked array
+    // (one companion per element). Each read of such a signal becomes, in place,
+    // the value the companion would carry: the read template with the selects in
+    // it (bare and element reads), or the dropped bits of a constant packed select
+    // behind their select. Writes are left alone. Planned in initialize() on the
+    // tree to be transformed: read node -> replacement text. A target with a read
+    // that cannot be written that way (a whole-array read, a variable packed
+    // select, `+=`/`++`, a read in a blocking LHS, a name declared twice) gets no
+    // mux at all; its select stays reserved and inert.
+    std::unordered_map<const SyntaxNode*, std::string> readSiteRewrites;
+    void planReadSites(const std::shared_ptr<SyntaxTree>& tree,
+                       const std::map<const DeclaratorSyntax*, std::vector<size_t>>& targets);
 public:
     BitMuxer(MuxContext& context) : context(context) {}
     std::shared_ptr<SyntaxTree> insertBitShrinkMuxes(const std::shared_ptr<SyntaxTree>);

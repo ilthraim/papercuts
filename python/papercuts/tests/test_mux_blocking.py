@@ -1,12 +1,19 @@
-"""Companion muxes leave blocking-written signals inert.
+"""Blocking-written signals get no companion; their bit-shrink is muxed at each read.
 
 A companion `x_papercuts` follows the register. A read placed after a blocking
 write in the same block (`x = x - 1; if (!x)`) sees the new value in the
 original and the old one through the companion, so the muxed design differed
-from the original with every select off (opencores osdvu). Bit-shrink and
-const-force selects for such a signal stay reserved but drive nothing; a signal
-written only with `<=` is still muxed.
+from the original with every select off (opencores osdvu). Such a signal gets no
+companion. Its bit-shrink is muxed at each read instead (BitMuxer read sites;
+test_mux_readsite.py proves the meaning), so the read after the write sees the
+written value as in the original. Its const-force select stays reserved and
+inert. A signal written only with `<=` still gets a companion. A function-local
+variable gets no companion either (its `assign` would land inside the function;
+opencores aes_cipher mix_col, video_systems_qnr assign_s), and is muxed at its
+reads the same way.
 """
+
+import re
 
 from papercuts import Papercutter
 from papercuts.pypercuts import insert_muxes_report
@@ -34,8 +41,9 @@ def run():
     text = print_tree(tree)
     assert "cnt_papercuts" not in text, text
     assert "r_papercuts" in text, text
-    reserved = [i for i, (t, _) in enumerate(cuts) if t.startswith(("bitshrink", "force-const"))]
-    assert set(reserved) - set(inserted), (reserved, sorted(inserted))  # cnt's selects are inert
+    shrink = [i for i, (t, _) in enumerate(cuts) if t == "bitshrink"]
+    assert set(shrink) <= set(inserted), (shrink, sorted(inserted))  # cnt's bit-shrink muxed at its read
+    assert re.search(r"!\{\(pc_sel\d+ \? 1'b0 : cnt\[3\]\), cnt\[2:0\]\}", text), text  # the read after the write
     # a function-local variable gets no companion: its `assign` would land inside
     # the function (opencores aes_cipher mix_col, video_systems_qnr assign_s)
     fsrc = """
@@ -53,8 +61,11 @@ endmodule
                                    binopMux=True, constForceMux=True)
     ftext = print_tree(ftree)
     assert "t_papercuts" not in ftext, ftext
+    assert re.search(r"g = \{\(pc_sel\d+ \? 1'b0 : t\[7", ftext), ftext  # muxed at its read
     assert not report_diagnostics(build_compilation_from([SyntaxTree.fromText(ftext)])), ftext
-    print("test_mux_blocking: OK (blocking-written signal inert, nonblocking one muxed, function local inert)")
+    assert not report_diagnostics(build_compilation_from([SyntaxTree.fromText(text)])), text
+    print("test_mux_blocking: OK (blocking-written and function-local signals muxed at their reads, "
+          "no companion; nonblocking one has a companion)")
 
 
 if __name__ == "__main__":

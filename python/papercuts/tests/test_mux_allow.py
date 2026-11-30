@@ -191,6 +191,18 @@ def run():
     else:
         raise AssertionError("allowed index past the cuts accepted")
 
+    # a casez is rejected only when one of its cuts is chosen: an unchosen one is left as written
+    wild = SRC.replace("case (a[1:0])", "casez (a[1:0])")
+    t, _ = insert_muxes_report(SyntaxTree.fromText(wild), True, True, True, caseMux=True, binopMux=True,
+                               constForceMux=True, allow=S, amounts=A)
+    assert "casez (a[1:0])" in print_tree(t)
+    try:
+        insert_muxes_report(SyntaxTree.fromText(wild), True, True, True, caseMux=True, allow=[case_a[0]])
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("a chosen casez cut was muxed")
+
     # allow=None is every cut, as before
     _, all_ins = insert_muxes_report(SyntaxTree.fromText(SRC), True, True, True, caseMux=True, binopMux=True,
                                      constForceMux=True)

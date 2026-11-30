@@ -482,9 +482,15 @@ std::shared_ptr<SyntaxTree> insertMuxes(const std::shared_ptr<SyntaxTree> tree, 
 
     // Case cuts prune an item; muxing that means reproducing the item's match, which
     // casez/casex wildcards make impossible to do faithfully. Reject up front rather
-    // than emit an unsound mux -- but only when case muxing was actually asked for.
-    if (caseMux)
-        rejectWildcardCases(tree, caseNodes);
+    // than emit an unsound mux -- but only when case muxing was actually asked for,
+    // and only for a chosen cut: an unchosen casez is never rewritten.
+    if (caseMux) {
+        decltype(caseNodes) chosenCases;
+        for (size_t i = 0; i < caseNodes.size(); ++i)
+            if (context.allowed(baseCase + i))
+                chosenCases.push_back(caseNodes[i]);
+        rejectWildcardCases(tree, chosenCases);
+    }
 
     ParentSetter PS;
 
@@ -918,6 +924,77 @@ std::optional<int> literalIndexOf(const ExpressionSyntax* expr) {
 // `<=` included -- or connected to an instance's output/inout port. A muxer
 // must not redirect it onto a read-side companion, nor a cut substitute it.
 static bool isAssignmentWriteTarget(const SyntaxNode& node, const PortDirections* ports);
+// Defined with the narrow-mode read rewrite: a use that reads the value (not a
+// write, not ++/--, not in an event control).
+static bool isNarrowedRead(const SyntaxNode& node, const PortDirections* ports);
+
+namespace {
+// The value a constant packed select of a signal reads through its companion:
+// `base` is the signal with any unpacked selects, `idx` the literal indices of
+// each packed selector in order (a bit select has first == second; only the last
+// may be a range). Positions of a cut dimension past its kept part read as
+// `(select ? fill : original)`, and a cut below the last selected dimension is
+// rebuilt position by position (renderPositions), so the result has the select's
+// original width and, with every select low, its original bits. nullopt when an
+// index is out of range or a range runs against its dimension; "" when no cut
+// touches the selected bits (the read is left as written). Unsigned only.
+std::optional<std::string> muxedSelectValue(const std::string& base, const std::vector<IntermediateDim>& dims,
+                                            const std::vector<std::pair<int, int>>& idx) {
+    size_t L = idx.size() - 1;
+    if (idx.empty() || L >= dims.size())
+        return std::nullopt;
+    auto pos = [&](const IntermediateDim& d, int v) { return d.left >= d.right ? v - d.right : d.right - v; };
+    std::string prefix;
+    std::vector<std::string> guards;  // selects of outer dims whose selected position was dropped
+    for (size_t d = 0; d < L; ++d) {
+        int p = pos(dims[d], idx[d].first);
+        if (idx[d].first != idx[d].second || p < 0 || p >= dims[d].width)
+            return std::nullopt;
+        if (dims[d].drop > 0 && p > dims[d].width - 1 - dims[d].drop)
+            guards.push_back(dims[d].select);
+        prefix += "[" + std::to_string(idx[d].first) + "]";
+    }
+    const auto& dl = dims[L];
+    int pa = pos(dl, idx[L].first), pb = pos(dl, idx[L].second);
+    if (pa < pb || pb < 0 || pa >= dl.width)
+        return std::nullopt;  // [a:b] must run MSB to LSB as the dimension does
+    bool cutBelow = false;
+    for (size_t j = L + 1; j < dims.size(); ++j)
+        cutBelow |= dims[j].drop > 0;
+    int keepHigh = dl.width - 1 - dl.drop;
+    bool droppedHere = dl.drop > 0 && pa > keepHigh;
+    if (guards.empty() && !droppedHere && !cutBelow)
+        return "";
+    std::vector<std::string> parts;
+    if (droppedHere) {
+        int lo = std::max(pb, keepHigh + 1);
+        parts.push_back("(" + dl.select + " ? " + fillBits((pa - lo + 1) * dl.inner, "1'b0") + " : " +
+                        renderPositions(base, dims, L, prefix, pa, lo, cutBelow) + ")");
+    }
+    if (pb <= keepHigh)
+        parts.push_back(renderPositions(base, dims, L, prefix, std::min(pa, keepHigh), pb, cutBelow));
+    std::string value = parts.size() == 1 ? parts[0] : "{" + parts[0] + ", " + parts[1] + "}";
+    int width = (pa - pb + 1) * dl.inner;
+    for (auto it = guards.rbegin(); it != guards.rend(); ++it)
+        value = "(" + *it + " ? " + fillBits(width, "1'b0") + " : " + value + ")";
+    return value;
+}
+
+template<typename F>
+void walkSyntax(const SyntaxNode& n, F&& f) {
+    f(n);
+    for (size_t i = 0; i < n.getChildCount(); ++i)
+        if (auto* ch = n.childNode(i))
+            walkSyntax(*ch, f);
+}
+
+bool insideOf(const SyntaxNode& n, const SyntaxNode* scope) {
+    for (const SyntaxNode* p = &n; p; p = p->parent)
+        if (p == scope)
+            return true;
+    return false;
+}
+} // namespace
 
 // MARK: BitMuxer
 std::shared_ptr<SyntaxTree> BitMuxer::insertBitShrinkMuxes(const std::shared_ptr<SyntaxTree> tree) {
@@ -943,6 +1020,8 @@ void BitMuxer::initialize(const std::shared_ptr<SyntaxTree> tree, size_t baseSel
     BitShrinkCollector collector(symbolicRanges);
     shrinkNodes = collector.getFoundNodes(tree);
     auto blocking = blockingProceduralTargets(tree);
+    readSiteRewrites.clear();
+    std::map<const DeclaratorSyntax*, std::vector<size_t>> readSite;
     for (size_t i = 0; i < shrinkNodes.size(); ++i) {
         // `i` is the target's position in the cut order and fixes its select, so a
         // target that cannot be muxed still consumes its index. It must NOT reach
@@ -960,13 +1039,235 @@ void BitMuxer::initialize(const std::shared_ptr<SyntaxTree> tree, size_t baseSel
             shrinkNodes[i].amount = a->second;
         }
         if (!canBuildCompanion(shrinkNodes[i]) || !atModuleScope(*shrinkNodes[i].decl) ||
-            blocking.contains(std::string(shrinkNodes[i].decl->name.valueText())))
+            blocking.contains(std::string(shrinkNodes[i].decl->name.valueText()))) {
+            readSite[shrinkNodes[i].decl].push_back(i);
             continue;
+        }
         targetsByDecl[shrinkNodes[i].decl].push_back(i);
         muxedNames.insert(std::string(shrinkNodes[i].decl->name.valueText()));
     }
+    // A declarator with one target on each side of that line cannot happen: every
+    // condition above is a property of the declarator, not of the dimension.
+    planReadSites(tree, readSite);
 
     initialized = true;
+}
+
+void BitMuxer::planReadSites(const std::shared_ptr<SyntaxTree>& tree,
+                             const std::map<const DeclaratorSyntax*, std::vector<size_t>>& targets) {
+    if (targets.empty())
+        return;
+    // Every declarator name in the tree: a name declared twice (a module signal and
+    // a function local, two functions' locals) cannot be told apart by name.
+    std::unordered_map<std::string, int> declared;
+    walkSyntax(tree->root(), [&](const SyntaxNode& n) {
+        if (n.kind == SyntaxKind::Declarator)
+            declared[std::string(n.as<DeclaratorSyntax>().name.valueText())]++;
+    });
+
+    struct Site {
+        const DeclaratorSyntax* decl;
+        std::vector<size_t> idx;
+        std::vector<IntermediateDim> dims;
+        bool isSigned = false;
+        size_t numUnpacked = 0;
+        const SyntaxNode* scope = nullptr;
+        std::string tmpl;
+        bool ok = true;
+        std::vector<std::pair<const SyntaxNode*, std::string>> rewrites;
+    };
+    std::unordered_map<std::string, Site> sites;
+    for (const auto& [decl, idxs] : targets) {
+        std::string name(decl->name.valueText());
+        std::optional<DeclShape> shape;
+        if (auto* dd = decl->parent->as_if<DataDeclarationSyntax>())
+            shape = shapeOf(*dd);
+        else if (auto* nd = decl->parent->as_if<NetDeclarationSyntax>())
+            shape = shapeOf(*nd);
+        if (!shape || declared[name] != 1)
+            continue;
+        std::vector<BitShrinkTarget> ts;
+        std::vector<std::string> sels;
+        for (size_t i : idxs) {
+            ts.push_back(shrinkNodes[i]);
+            sels.push_back("pc_sel" + std::to_string(baseSel + i));
+        }
+        auto dims = describeDims(*shape->dims, ts, sels);
+        if (!dims)
+            continue;  // a non-literal dimension: no template
+        Site site{decl, idxs, *dims, shape->isSigned, decl->dimensions.size()};
+        for (const SyntaxNode* p = decl->parent; p; p = p->parent) {
+            if (p->kind == SyntaxKind::FunctionDeclaration || p->kind == SyntaxKind::TaskDeclaration ||
+                p->kind == SyntaxKind::SequentialBlockStatement || p->kind == SyntaxKind::ParallelBlockStatement ||
+                p->kind == SyntaxKind::GenerateBlock || p->kind == SyntaxKind::ModuleDeclaration) {
+                site.scope = p;
+                break;
+            }
+        }
+        if (!site.scope)
+            continue;
+        std::string t = buildIntermediateRhs("@@", site.dims, site.isSigned);
+        site.tmpl = site.isSigned ? "$signed(" + t + ")" : t;
+        sites.emplace(name, std::move(site));
+    }
+
+    auto applyTemplate = [](const std::string& tmpl, const std::string& operand) {
+        std::string text = tmpl;
+        for (size_t pos = 0; (pos = text.find("@@", pos)) != std::string::npos; pos += operand.size())
+            text.replace(pos, 2, operand);
+        return text;
+    };
+    // Whether `n` sits under the left side of a plain blocking assignment, which
+    // handle(SyntaxNode) never descends into: a read there would not be rewritten.
+    auto inBlockingLhs = [](const SyntaxNode& n) {
+        const SyntaxNode* cur = &n;
+        for (const SyntaxNode* p = n.parent; p; cur = p, p = p->parent)
+            if (p->kind == SyntaxKind::AssignmentExpression &&
+                static_cast<const SyntaxNode*>(p->as<BinaryExpressionSyntax>().left) == cur)
+                return true;
+        return false;
+    };
+    // A loop's header or condition: with the read muxed, the iteration count would
+    // depend on a select, and the loop could no longer be unrolled at elaboration
+    // (Jasper VERI-2568 on opencores ahb_arbiter's `for (j = 9; j >= 1; j = j - 1)`).
+    auto inLoopControl = [](const SyntaxNode& n) {
+        const SyntaxNode* cur = &n;
+        for (const SyntaxNode* p = n.parent; p; cur = p, p = p->parent) {
+            if (p->kind == SyntaxKind::ForLoopStatement &&
+                cur != static_cast<const SyntaxNode*>(p->as<ForLoopStatementSyntax>().statement))
+                return true;
+            if (p->kind == SyntaxKind::LoopStatement &&
+                cur == static_cast<const SyntaxNode*>(p->as<LoopStatementSyntax>().expr))
+                return true;
+            if (p->kind == SyntaxKind::DoWhileStatement &&
+                cur == static_cast<const SyntaxNode*>(p->as<DoWhileStatementSyntax>().expr))
+                return true;
+        }
+        return false;
+    };
+    // Names read inside selector expressions must not be read-site targets: the
+    // whole select is replaced as text, so a read inside it would not be.
+    auto selectorsRead = [&](const IdentifierSelectNameSyntax& n) {
+        bool hit = false;
+        for (auto* sel : n.selectors)
+            walkSyntax(*sel, [&](const SyntaxNode& x) {
+                if (x.kind == SyntaxKind::IdentifierName &&
+                    sites.contains(std::string(x.as<IdentifierNameSyntax>().identifier.valueText())))
+                    hit = true;
+                if (x.kind == SyntaxKind::IdentifierSelectName &&
+                    sites.contains(std::string(x.as<IdentifierSelectNameSyntax>().identifier.valueText())))
+                    hit = true;
+            });
+        return hit;
+    };
+
+    walkSyntax(tree->root(), [&](const SyntaxNode& n) {
+        if (n.kind != SyntaxKind::IdentifierName && n.kind != SyntaxKind::IdentifierSelectName)
+            return;
+        Token id = n.kind == SyntaxKind::IdentifierName ? n.as<IdentifierNameSyntax>().identifier
+                                                        : n.as<IdentifierSelectNameSyntax>().identifier;
+        auto it = sites.find(std::string(id.valueText()));
+        if (it == sites.end() || !insideOf(n, it->second.scope))
+            return;
+        auto& site = it->second;
+        if (n.parent && (n.parent->kind == SyntaxKind::ScopedName || n.parent->kind == SyntaxKind::MemberAccessExpression))
+            return;  // another object's member, not this signal
+        if (isAssignmentWriteTarget(n, ports)) {
+            // `x += 1` reads x too; a plain or nonblocking write does not.
+            const SyntaxNode* cur = &n;
+            const SyntaxNode* p = n.parent;
+            while (p && p->kind == SyntaxKind::ConcatenationExpression)
+                cur = p, p = p->parent;
+            if (p && p->kind != SyntaxKind::AssignmentExpression && p->kind != SyntaxKind::NonblockingAssignmentExpression &&
+                BinaryExpressionSyntax::isKind(p->kind))
+                site.ok = false;
+            if (n.kind == SyntaxKind::IdentifierSelectName && selectorsRead(n.as<IdentifierSelectNameSyntax>()))
+                site.ok = false;
+            return;
+        }
+        if (!isNarrowedRead(n, ports)) {
+            const SyntaxNode* p = n.parent;
+            while (p && ExpressionSyntax::isKind(p->kind))
+                p = p->parent;
+            if (!(p && p->kind == SyntaxKind::SignalEventExpression))
+                site.ok = false;  // ++/--: read and written in one
+            return;               // a sensitivity entry stays as written
+        }
+        if (inBlockingLhs(n) || inLoopControl(n)) {
+            site.ok = false;
+            return;
+        }
+        std::string trivia;
+        for (const auto& t : n.getFirstToken().trivia())
+            trivia += t.getRawText();
+        if (n.kind == SyntaxKind::IdentifierName) {
+            if (site.numUnpacked != 0) {
+                site.ok = false;  // a whole unpacked array read at once
+                return;
+            }
+            site.rewrites.emplace_back(&n, trivia + applyTemplate(site.tmpl, std::string(id.valueText())));
+            return;
+        }
+        const auto& sn = n.as<IdentifierSelectNameSyntax>();
+        if (selectorsRead(sn) || sn.selectors.size() < site.numUnpacked) {
+            site.ok = false;
+            return;
+        }
+        std::string base(id.valueText());
+        for (size_t k = 0; k < site.numUnpacked; ++k)
+            base += trimWs(std::string(sn.selectors[k]->toString()));
+        if (sn.selectors.size() == site.numUnpacked) {
+            site.rewrites.emplace_back(&n, trivia + applyTemplate(site.tmpl, base));
+            return;
+        }
+        if (site.isSigned) {
+            site.ok = false;  // a packed select of a signed signal: the fill is a sign bit
+            return;
+        }
+        std::vector<std::pair<int, int>> idx;
+        for (size_t k = site.numUnpacked; k < sn.selectors.size(); ++k) {
+            auto* sel = sn.selectors[k]->selector;
+            std::optional<int> a, b;
+            if (auto* bit = sel ? sel->as_if<BitSelectSyntax>() : nullptr)
+                a = b = literalIndexOf(bit->expr);
+            else if (sel && sel->kind == SyntaxKind::SimpleRangeSelect) {
+                a = literalIndexOf(sel->as<RangeSelectSyntax>().left);
+                b = literalIndexOf(sel->as<RangeSelectSyntax>().right);
+            }
+            if (!a || !b || (k + 1 < sn.selectors.size() && *a != *b)) {
+                site.ok = false;  // a variable or indexed select, or a range before the last
+                return;
+            }
+            idx.emplace_back(*a, *b);
+        }
+        auto v = muxedSelectValue(base, site.dims, idx);
+        if (!v) {
+            site.ok = false;
+            return;
+        }
+        if (!v->empty())
+            site.rewrites.emplace_back(&n, trivia + *v);
+    });
+
+    for (auto& [name, site] : sites) {
+        if (!site.ok)
+            continue;
+        std::string all;
+        for (auto& [node, text] : site.rewrites) {
+            readSiteRewrites[node] = text;
+            all += text + " ";
+        }
+        // A select no read mentions controls nothing: it stays inert.
+        for (size_t i : site.idx) {
+            std::string sel = "pc_sel" + std::to_string(baseSel + i);
+            for (size_t pos = 0; (pos = all.find(sel, pos)) != std::string::npos; pos += sel.size()) {
+                if (pos + sel.size() < all.size() && std::isdigit(static_cast<unsigned char>(all[pos + sel.size()])))
+                    continue;
+                context.insertedSelects.push_back(baseSel + i);
+                break;
+            }
+        }
+    }
 }
 
 void BitMuxer::muxDeclaration(const SyntaxNode& node,
@@ -1013,6 +1314,10 @@ void BitMuxer::handle(const NetDeclarationSyntax& node) {
 }
 
 void BitMuxer::handle(const IdentifierNameSyntax& node) {
+    if (auto it = readSiteRewrites.find(&node); it != readSiteRewrites.end()) {
+        replace(node, parse(it->second));
+        return;
+    }
     // The companion carries the READ value; the original signal keeps its driver.
     // Every assignment operator counts, `<=` included: redirecting a procedural
     // write leaves the original undriven and gives the companion a second driver,
@@ -1028,14 +1333,22 @@ void BitMuxer::handle(const IdentifierNameSyntax& node) {
 }
 
 void BitMuxer::handle(const IdentifierSelectNameSyntax& node) {
+    if (auto it = readSiteRewrites.find(&node); it != readSiteRewrites.end()) {
+        replace(node, parse(it->second));
+        return;
+    }
     if (isAssignmentWriteTarget(node, ports)) {
-        return; // see handle(IdentifierNameSyntax)
+        visitDefault(node);  // the target is written, but its selectors are read
+        return;              // see handle(IdentifierNameSyntax)
     }
 
     std::string oldName{node.identifier.valueText()};
     if (muxedNames.contains(oldName)) {
         replaceToken(node, 0, makeId(persistString(alloc, oldName + "_papercuts")), true);
     }
+    // Reads inside the selectors (`busreq[j - 1]`) are reads of their own signals.
+    // Not descending left them on the original (ahb_arbiter's `j`).
+    visitDefault(node);
 }
 
 void BitMuxer::handle(const SyntaxNode& node) {
