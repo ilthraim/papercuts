@@ -686,6 +686,9 @@ private:
     size_t declCount = 0;
     // Names that got a companion signal, for redirecting reads onto it.
     std::unordered_set<std::string> muxedNames;
+    // Read-site form (see classify): name -> its allowed (force-0, force-1) selects;
+    // each read of the name is replaced by the cut's literal behind its select.
+    std::unordered_map<std::string, std::pair<std::optional<size_t>, std::optional<size_t>>> readSiteSels;
     // context.muxCount when this pass began; the pair of selects for signal i is
     // baseSel + 2*i (force 0) and baseSel + 2*i + 1 (force 1), matching cut order.
     size_t baseSel = 0;
@@ -701,7 +704,13 @@ public:
     // initialized on. insertMuxes computes it on the original tree for ExprMuxer's
     // const-priority gates, and checks it against what this pass then inserts.
     static std::unordered_map<std::string, std::vector<size_t>> plannedSelects(
-        const std::shared_ptr<SyntaxTree>& tree, size_t baseSel, const MuxContext& context);
+        const std::shared_ptr<SyntaxTree>& tree, size_t baseSel, const MuxContext& context,
+        const PortDirections* ports);
+    // How each const-force target (cut order) is muxed: a companion wire, at each
+    // read, or not at all (its selects reserved and inert). LoopControl: the signal
+    // is read in a loop's header or condition; choosing such a cut is an error.
+    enum class Form { Companion, ReadSite, Inert, LoopControl };
+    static std::vector<Form> classify(const std::shared_ptr<SyntaxTree>& tree, const PortDirections* ports);
     void handle(const DataDeclarationSyntax& node);
     void handle(const NetDeclarationSyntax& node);
     void handle(const IdentifierNameSyntax& node);

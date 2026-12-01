@@ -499,7 +499,7 @@ std::shared_ptr<SyntaxTree> insertMuxes(const std::shared_ptr<SyntaxTree> tree, 
     // the original tree and checked below against what ConstForceMuxer inserts.
     std::unordered_map<std::string, std::vector<size_t>> forceSels;
     if (constPriority && constForceMux)
-        forceSels = ConstForceMuxer::plannedSelects(tree, baseConstForce, context);
+        forceSels = ConstForceMuxer::plannedSelects(tree, baseConstForce, context, &portDirections);
 
     // Ternary and `if` first, and together: they are the only passes that both read
     // and rewrite arbitrary expressions, so they have to run while the tree is still
@@ -1629,19 +1629,73 @@ std::shared_ptr<SyntaxTree> ConstForceMuxer::insertConstForceMuxes(const std::sh
     return transform(tree);
 }
 
+std::vector<ConstForceMuxer::Form> ConstForceMuxer::classify(const std::shared_ptr<SyntaxTree>& tree,
+                                                             const PortDirections* ports) {
+    // One form per const-force target, in cut order. A companion needs a continuous
+    // assign at module scope, which a blocking-written signal (a later read in the
+    // block sees the new value; the companion would not) or a block/function-local
+    // one cannot have: those are muxed at each read instead, which is exactly the
+    // cut -- the cutter substitutes the literal at every read of the name. Inert: a
+    // name declared twice (the cutter keys forcing by name), no read at all (the cut
+    // changes nothing). LoopControl: a read in a loop's header or condition, where a
+    // mux in either form would make the iteration count depend on a select (Jasper
+    // cannot unroll it); choosing such a cut is an error (checkChosen).
+    auto found = ConstForceCollector().getFoundNodes(tree);
+    auto blocking = blockingProceduralTargets(tree);  // see BlockingWriteCollector
+    std::unordered_map<std::string, size_t> declared, reads;
+    std::unordered_set<std::string> loopRead;
+    for (const auto* d : found)
+        ++declared[std::string(d->name.valueText())];
+    walkSyntax(tree->root(), [&](const SyntaxNode& n) {
+        if (n.kind != SyntaxKind::IdentifierName)
+            return;
+        std::string name{n.as<IdentifierNameSyntax>().identifier.valueText()};
+        if (!declared.contains(name) || isAssignmentWriteTarget(n, ports))
+            return;
+        ++reads[name];
+        if (inLoopControl(n))
+            loopRead.insert(name);
+    });
+    std::vector<Form> out;
+    for (const auto* d : found) {
+        std::string name{d->name.valueText()};
+        if (loopRead.contains(name))
+            out.push_back(Form::LoopControl);
+        else if (declared[name] > 1)
+            out.push_back(Form::Inert);
+        else if (blocking.contains(name) || !atModuleScope(*d))
+            out.push_back(reads[name] ? Form::ReadSite : Form::Inert);
+        else
+            out.push_back(Form::Companion);
+    }
+    return out;
+}
+
+// A chosen const-force cut on a signal read in loop control cannot be muxed: an
+// error, not an inert select, so the cut set is never silently narrowed.
+static void checkChosen(ConstForceMuxer::Form form, const DeclaratorSyntax& decl, size_t sel0,
+                        const MuxContext& context) {
+    if (form == ConstForceMuxer::Form::LoopControl && (context.allowed(sel0) || context.allowed(sel0 + 1)))
+        throw std::invalid_argument("insertMuxes: force-const cut " + std::to_string(sel0) + "/" +
+                                    std::to_string(sel0 + 1) + " on `" + std::string(decl.name.valueText()) +
+                                    "`, which a loop header or condition reads: its mux would make the "
+                                    "iteration count depend on a select");
+}
+
 void ConstForceMuxer::initialize(const std::shared_ptr<SyntaxTree> tree, size_t baseSel,
                                  const PortDirections* ports) {
     this->ports = ports;
     this->baseSel = baseSel;
     selsByDecl.clear();
     muxedNames.clear();
+    readSiteSels.clear();
 
-    ConstForceCollector collector;
-    auto found = collector.getFoundNodes(tree);
+    auto found = ConstForceCollector().getFoundNodes(tree);
     declCount = found.size();
-    auto blocking = blockingProceduralTargets(tree);  // see BlockingWriteCollector
+    auto forms = classify(tree, ports);
     for (size_t i = 0; i < found.size(); ++i) {
-        if (blocking.contains(std::string(found[i]->name.valueText())) || !atModuleScope(*found[i]))
+        checkChosen(forms[i], *found[i], baseSel + 2 * i, context);
+        if (forms[i] == Form::Inert)
             continue;  // reserved, inert
         std::optional<size_t> s0 = baseSel + 2 * i, s1 = baseSel + 2 * i + 1;
         if (!context.allowed(*s0))
@@ -1649,28 +1703,37 @@ void ConstForceMuxer::initialize(const std::shared_ptr<SyntaxTree> tree, size_t 
         if (!context.allowed(*s1))
             s1.reset();
         if (!s0 && !s1)
-            continue;  // neither polarity chosen: no companion, reads stay on the signal
+            continue;  // neither polarity chosen: no mux, reads stay on the signal
+        std::string name(found[i]->name.valueText());
+        if (forms[i] == Form::ReadSite) {
+            readSiteSels[name] = {s0, s1};
+            for (auto s : {s0, s1})
+                if (s)
+                    context.insertedSelects.push_back(*s);
+            continue;
+        }
         selsByDecl[found[i]] = {s0, s1};
-        muxedNames.insert(std::string(found[i]->name.valueText()));
+        muxedNames.insert(name);
     }
 
     initialized = true;
 }
 
 std::unordered_map<std::string, std::vector<size_t>> ConstForceMuxer::plannedSelects(
-    const std::shared_ptr<SyntaxTree>& tree, size_t baseSel, const MuxContext& context) {
+    const std::shared_ptr<SyntaxTree>& tree, size_t baseSel, const MuxContext& context,
+    const PortDirections* ports) {
     // The same choice initialize() makes, keyed by name (what the cutter's
     // readsForcedSignal matches on).
     std::unordered_map<std::string, std::vector<size_t>> out;
     auto found = ConstForceCollector().getFoundNodes(tree);
-    auto blocking = blockingProceduralTargets(tree);
+    auto forms = classify(tree, ports);
     for (size_t i = 0; i < found.size(); ++i) {
-        std::string name(found[i]->name.valueText());
-        if (blocking.contains(name) || !atModuleScope(*found[i]))
+        checkChosen(forms[i], *found[i], baseSel + 2 * i, context);
+        if (forms[i] == Form::Inert)
             continue;
         for (size_t s : {baseSel + 2 * i, baseSel + 2 * i + 1})
             if (context.allowed(s))
-                out[name].push_back(s);
+                out[std::string(found[i]->name.valueText())].push_back(s);
     }
     return out;
 }
@@ -1727,8 +1790,30 @@ void ConstForceMuxer::handle(const IdentifierNameSyntax& node) {
         return;
 
     std::string name{node.identifier.valueText()};
-    if (muxedNames.contains(name))
+    if (muxedNames.contains(name)) {
         replaceToken(node, 0, makeId(persistString(alloc, name + "_papercuts")), true);
+        return;
+    }
+    // Read-site form: the read becomes `(s1 ? 1'b1 : (s0 ? 1'b0 : x))`, the cutter's
+    // literal behind its select (force-1 wins, as in the cutter and the companion).
+    auto it = readSiteSels.find(name);
+    if (it == readSiteSels.end())
+        return;
+    auto [s0, s1] = it->second;
+    // spelled as the companion's assign is: `(s1 ? 1'b1 : (s0 ? 1'b0 : x))`, with the
+    // read's own leading trivia on the outer parenthesis
+    ExpressionSyntax* inner = &makeIdentExpr(name, true);
+    if (s0) {
+        auto& t = makeTernary(makeIdentExpr("pc_sel" + std::to_string(*s0)), makeIntLiteral("1'b0", spaced()),
+                              *inner);
+        inner = s1 ? &makeParen(t, true) : &t;
+    }
+    ExpressionSyntax* top = inner;
+    if (s1)
+        top = &makeTernary(makeIdentExpr("pc_sel" + std::to_string(*s1)), makeIntLiteral("1'b1", spaced()), *inner);
+    this->replace(node, factory.parenthesizedExpression(
+                            makeToken(TokenKind::OpenParenthesis, "(", node.identifier.trivia()), *top,
+                            makeToken(TokenKind::CloseParenthesis, ")")));
 }
 
 void ConstForceCollector::handle(const DeclaratorSyntax& node) {

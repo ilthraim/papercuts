@@ -84,10 +84,13 @@ def _reduce(e):
             t = re.match(r"^(1'b[01])\s*(\|\||\||&&|&)\s*(.*)$", b, re.S)
             if t:
                 lit, op, rest = t.group(1), t.group(2), t.group(3)
+                # a leftover chain (`1'b0 || a || b` -> `a || b`) stays a group, or an
+                # operator outside it (`!`, `&&`) would bind to its first operand only
+                kept = "(" + rest + ")" if re.search(r"\|\||&&|[|&]", rest) else rest
                 if op in ("|", "||"):
-                    rep = "1'b1" if lit == "1'b1" else rest
+                    rep = "1'b1" if lit == "1'b1" else kept
                 else:
-                    rep = rest if lit == "1'b1" else "1'b0"
+                    rep = kept if lit == "1'b1" else "1'b0"
         if rep is None:
             key, n = "@%d@" % n, n + 1
             store[key] = "(" + b + ")"
