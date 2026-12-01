@@ -197,7 +197,10 @@ std::shared_ptr<SyntaxTree> insertMuxes(
     // Mux only these cut indices (nullopt: all), each bit-shrink one by `amounts`
     // bits (default 1), as cutIndex(indices, amounts) cuts them. See MuxContext.
     const std::optional<std::vector<size_t>>& allow = std::nullopt,
-    const std::unordered_map<size_t, int>& amounts = {});
+    const std::unordered_map<size_t, int>& amounts = {},
+    // The cutter's constPriority, which the muxes must reproduce: with it on, a
+    // force-const select gates the binop and case selects the cutter would drop.
+    bool constPriority = true);
 
 std::shared_ptr<SyntaxTree> renameModule(const std::shared_ptr<SyntaxTree> tree, std::string newName);
 
@@ -518,9 +521,22 @@ private:
     // never prunable and so never appears here.
     std::unordered_map<const CaseStatementSyntax*, std::unordered_map<size_t, size_t>> caseSel;
 
-    // Replacement predicate for a ternary or an `if`: sel1 || (!sel0 && (<pred>)).
+    // Const priority (Papercutter::applyConstPriority), when on: signal name -> the
+    // force-const selects muxed for it. A binop select whose dropped operand reads
+    // one of these signals, and a case-item select whose selector does, is gated off
+    // while any of them is on, as the cutter drops those cuts. Empty when off.
+    std::unordered_map<std::string, std::vector<size_t>> forceSels;
+    const PortDirections* ports = nullptr;  // which instance connections are writes
+    // The force selects of the forced signals `node` reads (readsForcedSignal's walk).
+    std::vector<size_t> forcedReads(const SyntaxNode& node) const;
+    // `pc_sel<sel>`, or `(pc_sel<sel> && !(pc_sel<g0> || ...))` when gated.
+    ExpressionSyntax& gatedSelect(size_t sel, const std::vector<size_t>& gates);
+
+    // Replacement predicate for a ternary or an `if`: !sel0 && (sel1 || (<pred>)).
     // sel0 forces the false branch, sel1 the true branch -- matching the even/odd
-    // cut order for both families. An absent select is left out of the predicate.
+    // cut order for both families. With both on the false branch wins, as in the
+    // cutter (selectCuts keeps the lower, keep-false index). An absent select is
+    // left out of the predicate.
     ExpressionSyntax& muxPredicate(const ConditionalPredicateSyntax& pred, const SelPair& sels);
 
 public:
@@ -533,7 +549,9 @@ public:
     void initialize(const std::shared_ptr<SyntaxTree>, bool ternaryMux, size_t baseTernary,
                     bool ifMux, size_t baseIf, bool binopMux, size_t baseBinop,
                     bool binopsInConditionsOnly, bool caseMux, size_t baseCase,
-                    const MuxContext& context = MuxContext{});
+                    const MuxContext& context = MuxContext{},
+                    std::unordered_map<std::string, std::vector<size_t>> forceSels = {},
+                    const PortDirections* ports = nullptr);
     void handle(const ConditionalExpressionSyntax& node);
     void handle(const ConditionalStatementSyntax& node);
     void handle(const BinaryExpressionSyntax& node);
@@ -679,6 +697,11 @@ public:
     ConstForceMuxer(MuxContext& context) : context(context) {}
     std::shared_ptr<SyntaxTree> insertConstForceMuxes(const std::shared_ptr<SyntaxTree>);
     void initialize(const std::shared_ptr<SyntaxTree>, size_t baseSel, const PortDirections* ports = nullptr);
+    // Signal name -> its allowed force selects, for a tree this muxer would be
+    // initialized on. insertMuxes computes it on the original tree for ExprMuxer's
+    // const-priority gates, and checks it against what this pass then inserts.
+    static std::unordered_map<std::string, std::vector<size_t>> plannedSelects(
+        const std::shared_ptr<SyntaxTree>& tree, size_t baseSel, const MuxContext& context);
     void handle(const DataDeclarationSyntax& node);
     void handle(const NetDeclarationSyntax& node);
     void handle(const IdentifierNameSyntax& node);

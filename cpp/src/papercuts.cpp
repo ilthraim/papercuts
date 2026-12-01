@@ -412,7 +412,8 @@ std::shared_ptr<SyntaxTree> insertMuxes(const std::shared_ptr<SyntaxTree> tree, 
                                         bool shrinkWithIntermediate, std::vector<size_t>* insertedOut,
                                         const PortDirections& portDirections,
                                         const std::optional<std::vector<size_t>>& allow,
-                                        const std::unordered_map<size_t, int>& amounts) {
+                                        const std::unordered_map<size_t, int>& amounts,
+                                        bool constPriority) {
     std::shared_ptr<SyntaxTree> newTree = tree;
     std::vector<std::shared_ptr<SyntaxTree>> keepAlive;
 
@@ -494,13 +495,19 @@ std::shared_ptr<SyntaxTree> insertMuxes(const std::shared_ptr<SyntaxTree> tree, 
 
     ParentSetter PS;
 
+    // Const priority: the force selects that gate binop and case selects, planned on
+    // the original tree and checked below against what ConstForceMuxer inserts.
+    std::unordered_map<std::string, std::vector<size_t>> forceSels;
+    if (constPriority && constForceMux)
+        forceSels = ConstForceMuxer::plannedSelects(tree, baseConstForce, context);
+
     // Ternary and `if` first, and together: they are the only passes that both read
     // and rewrite arbitrary expressions, so they have to run while the tree is still
     // the one their targets were collected from.
     if (ternaryMux || ifMux || binopMux || caseMux) {
         ExprMuxer EM;
         EM.initialize(newTree, ternaryMux, baseTernary, ifMux, baseIf, binopMux, baseBinop,
-                      binopsInConditionsOnly, caseMux, baseCase, context);
+                      binopsInConditionsOnly, caseMux, baseCase, context, forceSels, &portDirections);
         auto transformed = EM.insertExprMuxes(newTree);
         context.insertedSelects.insert(context.insertedSelects.end(), EM.insertedSelects.begin(),
                                        EM.insertedSelects.end());
@@ -530,6 +537,21 @@ std::shared_ptr<SyntaxTree> insertMuxes(const std::shared_ptr<SyntaxTree> tree, 
         auto transformed = CFM.insertConstForceMuxes(newTree);
         keepAlive.push_back(newTree);
         newTree = transformed;
+        if (constPriority) {
+            std::vector<size_t> planned, got;
+            for (const auto& [_, sels] : forceSels)
+                planned.insert(planned.end(), sels.begin(), sels.end());
+            for (size_t s : context.insertedSelects)
+                if (s >= baseConstForce)
+                    got.push_back(s);
+            std::sort(planned.begin(), planned.end());
+            std::sort(got.begin(), got.end());
+            got.erase(std::unique(got.begin(), got.end()), got.end());
+            if (planned != got)
+                throw std::logic_error("insertMuxes: the const-priority gates name " +
+                                       std::to_string(planned.size()) + " force selects, but " +
+                                       std::to_string(got.size()) + " were muxed");
+        }
     }
 
     if (insertedOut) {
@@ -1635,6 +1657,24 @@ void ConstForceMuxer::initialize(const std::shared_ptr<SyntaxTree> tree, size_t 
     initialized = true;
 }
 
+std::unordered_map<std::string, std::vector<size_t>> ConstForceMuxer::plannedSelects(
+    const std::shared_ptr<SyntaxTree>& tree, size_t baseSel, const MuxContext& context) {
+    // The same choice initialize() makes, keyed by name (what the cutter's
+    // readsForcedSignal matches on).
+    std::unordered_map<std::string, std::vector<size_t>> out;
+    auto found = ConstForceCollector().getFoundNodes(tree);
+    auto blocking = blockingProceduralTargets(tree);
+    for (size_t i = 0; i < found.size(); ++i) {
+        std::string name(found[i]->name.valueText());
+        if (blocking.contains(name) || !atModuleScope(*found[i]))
+            continue;
+        for (size_t s : {baseSel + 2 * i, baseSel + 2 * i + 1})
+            if (context.allowed(s))
+                out[name].push_back(s);
+    }
+    return out;
+}
+
 void ConstForceMuxer::muxDeclaration(const SyntaxNode& node,
                                      const SeparatedSyntaxList<DeclaratorSyntax>& declarators,
                                      const DeclShape& shape) {
@@ -1758,7 +1798,11 @@ static constexpr size_t kBinopNestLimit = 10;
 void ExprMuxer::initialize(const std::shared_ptr<SyntaxTree> tree, bool ternaryMux,
                            size_t baseTernary, bool ifMux, size_t baseIf, bool binopMux,
                            size_t baseBinop, bool binopsInConditionsOnly, bool caseMux,
-                           size_t baseCase, const MuxContext& context) {
+                           size_t baseCase, const MuxContext& context,
+                           std::unordered_map<std::string, std::vector<size_t>> forceSels,
+                           const PortDirections* ports) {
+    this->forceSels = std::move(forceSels);
+    this->ports = ports;
     // A select that is not allowed is absent; a target with none left gets no mux.
     auto pick = [&](size_t sel) { return context.allowed(sel) ? std::optional<size_t>(sel) : std::nullopt; };
     ternarySel.clear();
@@ -1843,15 +1887,53 @@ ExpressionSyntax& ExprMuxer::muxPredicate(const ConditionalPredicateSyntax& pred
     // it still resolves when the tree is cloned. Logical operators, not bitwise: a
     // condition is true when ANY bit is set, and `!sel0 & (cond)` with a multi-bit
     // cond kept only bit 0 (`if (tx_bits_remaining)` false at 4; opencores osdvu).
+    // Keep-false outermost: with both selects on the false branch wins, which is
+    // what the cutter writes (selectCuts emplaces the lower, keep-false index first).
     ExpressionSyntax* value = &makeParen(*pred.conditions[0]->expr, true);
+    if (sels.second)
+        value = &makeBinary(SyntaxKind::LogicalOrExpression, makeIdentExpr("pc_sel" + std::to_string(*sels.second)),
+                            TokenKind::DoubleOr, "||", *value);
     if (sels.first)
         value = &makeBinary(SyntaxKind::LogicalAndExpression,
                             makeNot(makeIdentExpr("pc_sel" + std::to_string(*sels.first))),
-                            TokenKind::DoubleAnd, "&&", *value);
-    if (sels.second)
-        value = &makeBinary(SyntaxKind::LogicalOrExpression, makeIdentExpr("pc_sel" + std::to_string(*sels.second)),
-                            TokenKind::DoubleOr, "||", sels.first ? makeParen(*value, true) : *value);
+                            TokenKind::DoubleAnd, "&&", sels.second ? makeParen(*value, true) : *value);
     return makeParen(*value);
+}
+
+std::vector<size_t> ExprMuxer::forcedReads(const SyntaxNode& node) const {
+    // Papercutter::readsForcedSignal's walk: a bare identifier read (not a write
+    // target) whose name is a forced signal.
+    std::vector<size_t> out;
+    if (forceSels.empty())
+        return out;
+    std::function<void(const SyntaxNode&)> walk = [&](const SyntaxNode& n) {
+        if (n.kind == SyntaxKind::IdentifierName) {
+            const auto& id = n.as<IdentifierNameSyntax>();
+            auto it = forceSels.find(std::string(id.identifier.valueText()));
+            if (it != forceSels.end() && !isAssignmentWriteTarget(id, ports))
+                out.insert(out.end(), it->second.begin(), it->second.end());
+        }
+        for (size_t i = 0; i < n.getChildCount(); ++i)
+            if (auto* ch = n.childNode(i))
+                walk(*ch);
+    };
+    walk(node);
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+ExpressionSyntax& ExprMuxer::gatedSelect(size_t sel, const std::vector<size_t>& gates) {
+    ExpressionSyntax& s = makeIdentExpr("pc_sel" + std::to_string(sel));
+    if (gates.empty())
+        return s;
+    ExpressionSyntax* any = nullptr;
+    for (size_t g : gates) {
+        auto& id = makeIdentExpr("pc_sel" + std::to_string(g), any != nullptr);
+        any = any ? &makeBinary(SyntaxKind::LogicalOrExpression, *any, TokenKind::DoubleOr, "||", id) : &id;
+    }
+    return makeParen(makeBinary(SyntaxKind::LogicalAndExpression, s, TokenKind::DoubleAnd, "&&",
+                                makeNot(makeParen(*any))));
 }
 
 void ExprMuxer::handle(const ConditionalExpressionSyntax& node) {
@@ -1888,6 +1970,8 @@ void ExprMuxer::handle(const CaseStatementSyntax& node) {
     // the final else, so the chain always terminates. casez/casex are rejected
     // before we get here: `==?` cannot reproduce their wildcard matching.
     const auto& selForItem = found->second;
+    // Const priority drops every cut of a case whose selector reads a forced signal.
+    auto caseGates = forcedReads(*node.expr);
 
     SyntaxNode* tail = nullptr;
     for (auto* item : node.items) {
@@ -1928,7 +2012,7 @@ void ExprMuxer::handle(const CaseStatementSyntax& node) {
         ExpressionSyntax* guard = match;
         if (auto sel = selForItem.find(r); sel != selForItem.end()) {
             guard = &makeBinary(SyntaxKind::LogicalAndExpression,
-                                makeNot(makeIdentExpr("pc_sel" + std::to_string(sel->second))),
+                                makeNot(gatedSelect(sel->second, caseGates)),
                                 TokenKind::DoubleAnd, "&&", makeParen(*match, true));
             insertedSelects.push_back(sel->second);
         }
@@ -1967,15 +2051,24 @@ void ExprMuxer::handle(const BinaryExpressionSyntax& node) {
         auto& original = makeParen(makeBinary(node.kind, *node.left, node.operatorToken, *node.right));
 
         // Innermost first: keep-right when its select is set, else the original;
-        // then keep-left outermost. A select that is not allowed is left out.
+        // then keep-left outermost. A select that is not allowed is left out. Under
+        // const priority each is gated off while a force select is on for a signal
+        // its DROPPED operand reads (keep-right drops the left one). The cutter
+        // resolves the pair first (keep-left wins) and applies priority after, so a
+        // keep-left dropped by priority leaves the binop uncut rather than falling
+        // back to keep-right: keep-right is then gated by keep-left's select too.
+        auto gatesL = selL ? forcedReads(*node.right) : std::vector<size_t>{};
+        auto gatesR = selR ? forcedReads(*node.left) : std::vector<size_t>{};
+        if (selL && !gatesL.empty())
+            gatesR.push_back(*selL);
         ExpressionSyntax* value = &original;
         if (selR) {
-            value = &makeParen(makeTernary(makeIdentExpr("pc_sel" + std::to_string(*selR)),
+            value = &makeParen(makeTernary(gatedSelect(*selR, gatesR),
                                            makeParen(*node.right, true), original));
             insertedSelects.push_back(*selR);
         }
         if (selL) {
-            value = &makeParen(makeTernary(makeIdentExpr("pc_sel" + std::to_string(*selL)),
+            value = &makeParen(makeTernary(gatedSelect(*selL, gatesL),
                                            makeParen(*node.left, true), *value));
             insertedSelects.push_back(*selL);
         }

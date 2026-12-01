@@ -46,10 +46,12 @@ NB_MODULE(pypercuts, m) {
            bool caseMux, bool binopMux, bool constForceMux, bool binopsInConditionsOnly,
            const std::unordered_map<std::string, std::vector<std::pair<int, int>>>& symbolicRanges,
            bool shrinkWithIntermediate, const papercuts::PortDirections& portDirections,
-           const std::optional<std::vector<size_t>>& allow, const std::unordered_map<size_t, int>& amounts) {
+           const std::optional<std::vector<size_t>>& allow, const std::unordered_map<size_t, int>& amounts,
+           bool constPriority) {
             return standalone(papercuts::insertMuxes(tree, bitMux, ternaryMux, ifMux, caseMux, binopMux,
                                                      constForceMux, binopsInConditionsOnly, symbolicRanges,
-                                                     shrinkWithIntermediate, nullptr, portDirections, allow, amounts));
+                                                     shrinkWithIntermediate, nullptr, portDirections, allow, amounts,
+                                                     constPriority));
         },
         nb::arg("tree"),
         nb::arg("bitMux") = false,
@@ -64,6 +66,7 @@ NB_MODULE(pypercuts, m) {
         nb::arg("portDirections") = papercuts::PortDirections{},
         nb::arg("allow") = nb::none(),
         nb::arg("amounts") = std::unordered_map<size_t, int>{},
+        nb::arg("constPriority") = true,
         "Insert muxes into a SyntaxTree. `symbolicRanges` must be the same map the "
         "Papercutter for this module was given, or the bit-shrink band's width differs "
         "between enumeration and insertion and every later select shifts off its cut index. "
@@ -76,12 +79,13 @@ NB_MODULE(pypercuts, m) {
            bool caseMux, bool binopMux, bool constForceMux, bool binopsInConditionsOnly,
            const std::unordered_map<std::string, std::vector<std::pair<int, int>>>& symbolicRanges,
            bool shrinkWithIntermediate, const papercuts::PortDirections& portDirections,
-           const std::optional<std::vector<size_t>>& allow, const std::unordered_map<size_t, int>& amounts) {
+           const std::optional<std::vector<size_t>>& allow, const std::unordered_map<size_t, int>& amounts,
+           bool constPriority) {
             std::vector<size_t> inserted;
             auto tr = papercuts::insertMuxes(tree, bitMux, ternaryMux, ifMux, caseMux, binopMux,
                                              constForceMux, binopsInConditionsOnly, symbolicRanges,
                                              shrinkWithIntermediate, &inserted, portDirections, allow,
-                                             amounts);
+                                             amounts, constPriority);
             return nb::make_tuple(standalone(tr), inserted);
         },
         nb::arg("tree"),
@@ -97,6 +101,7 @@ NB_MODULE(pypercuts, m) {
         nb::arg("portDirections") = papercuts::PortDirections{},
         nb::arg("allow") = nb::none(),
         nb::arg("amounts") = std::unordered_map<size_t, int>{},
+        nb::arg("constPriority") = true,
         "insert_muxes, plus the sorted select numbers a control was actually emitted for. "
         "Every index below the port count is reserved; the ones missing here drive nothing."
     );

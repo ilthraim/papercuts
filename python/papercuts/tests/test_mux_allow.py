@@ -149,18 +149,14 @@ def run():
     assert "if (d)" in muxed and re.search(r"case \(a\[1:0\]\)", muxed), muxed
     assert not re.search(r"case \(op\)", muxed), muxed  # the chosen case became a guarded chain
 
-    # every setting of S's selects is the cut of that subset (pairs never both on)
+    # every setting of S's selects is the cut of that subset, both ternary halves
+    # included (keep-false wins in both; test_mux_priority.py covers the collisions)
     rng = random.Random(7)
     subsets = [[], S] + [[i] for i in S]
     while len(subsets) < 40:
-        t = [i for i in S if rng.random() < 0.5]
-        if tern[0] in t and tern[1] in t:
-            t.remove(rng.choice((tern[0], tern[1])))
-        subsets.append(t)
+        subsets.append([i for i in S if rng.random() < 0.5])
     proved = 0
     for t in subsets:
-        if tern[0] in t and tern[1] in t:
-            continue
         cut = pc.cut_index_text(sorted(t), {i: A[i] for i in t if i in A})
         assert not pc.narrow_gaps(), pc.narrow_gaps()
         if shutil.which("yosys"):

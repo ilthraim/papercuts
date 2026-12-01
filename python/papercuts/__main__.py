@@ -1290,6 +1290,9 @@ async def main():
                 portDirections=child_port_directions(tree, port_directions),
                 allow=None if chosen is None else chosen.get(name, ([], {}))[0],
                 amounts={} if chosen is None else chosen.get(name, ([], {}))[1],
+                # The cutter's const priority (pc.const_priority below), which the
+                # muxes reproduce: a force select gates the binop/case cuts it drops.
+                constPriority=args.const_priority,
             )
             muxed[name] = rewrite
             mux_inserted[name] = set(inserted)
