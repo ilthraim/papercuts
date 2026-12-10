@@ -225,6 +225,9 @@ class Session:
     engines: int = 0
 
     def __post_init__(self):
+        # Jasper runs in each session's own directory: every path it reads is absolute
+        self.base_dir = os.path.abspath(self.base_dir)
+        self.golden_files = [os.path.abspath(f) for f in self.golden_files]
         m = self.manifest
         self.top = m["top"]
         self.muxed_top = m["modules"][self.top]["muxed_name"]
@@ -267,6 +270,7 @@ class Session:
 async def run_session(sess: Session, wd: str, variants: list[Variant], prove: bool,
                       limit: "int | None") -> tuple[dict, str, str]:
     """Run one Jasper session; -> (parse_session result, stdout, the jg.log path)."""
+    wd = os.path.abspath(wd)
     if os.path.exists(wd):
         shutil.rmtree(wd)
     os.makedirs(wd)
@@ -415,7 +419,7 @@ class Closure:
                  reset_name: str, reset_active: str, results_path: "str | None" = None, tracker=None,
                  log: Callable[[str], None] = lambda s: None):
         self.s, self.selects = sess, list(selects)
-        self.work, self.sem, self.jobs, self.lim = work_dir, semaphore, max(1, jobs), limits
+        self.work, self.sem, self.jobs, self.lim = os.path.abspath(work_dir), semaphore, max(1, jobs), limits
         self.reset_name, self.reset_active = reset_name, reset_active
         self.results_path, self.tracker, self.log = results_path, tracker, log
         self.zero = {p: "0" for p in sess.ports}
