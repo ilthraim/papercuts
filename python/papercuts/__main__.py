@@ -84,6 +84,122 @@ def forwarded_selects(modules, kids: dict[str, list[str]], own: dict[str, int]) 
     return fwd
 
 
+# MARK: Mux construction
+@dataclass
+class MuxBuild:
+    """The muxed design written by `build_muxed`, as the manifest needs it."""
+
+    files: dict[str, str]                         # module -> its muxed file
+    inserted: dict[str, set[int]]                 # module -> selects a control was emitted for
+    amounts: dict[str, dict[int, int]]            # module -> bit-shrink amounts muxed
+    forwarded: dict[str, list[tuple[str, int]]]   # module -> (module, select) it carries for those below
+    renames: dict[str, str]                       # module -> its muxed name ({} with no suffix)
+
+
+def build_muxed(conc_trees, targets: set[str], *, fams: set[str],
+                chosen: "dict[str, tuple[list[int], dict[int, int]]] | None",
+                symbolic_ranges: dict, port_directions: dict, binops_in_conditions_only: bool,
+                shrink_with_intermediate: bool, const_priority: bool, suffix: str, mux_dir: str) -> MuxBuild:
+    """Mux the `targets` modules of `conc_trees`, wire the selects up the
+    hierarchy, rename the muxed copies, and write them to `mux_dir`.
+
+    `chosen` (--mux-cuts, and the subset closure's kept set): per module, the cuts
+    to mux and their bit-shrink amounts; None muxes every cut. The cutter options
+    must be exactly what each module's Papercutter gets: insert_muxes builds one
+    internally to take the cut bands from, so a difference here is a difference in
+    what pc_sel<N> means."""
+    os.makedirs(mux_dir, exist_ok=True)
+    muxed: dict[str, SyntaxTree] = {}
+    # Selects a control was actually emitted for, per module. The rest of
+    # 0..N-1 are reserved ports that drive nothing; the manifest reports them
+    # as `inserted: false` so no consumer mistakes one for a testable cut.
+    inserted_by: dict[str, set[int]] = {}
+    amounts: dict[str, dict[int, int]] = {}
+    for tree, name in conc_trees:
+        # An excluded or non-target module is never cut, so it has no selects to
+        # insert -- muxing it would only burn time rebuilding a module that is
+        # kept verbatim.
+        if name not in targets:
+            continue
+        rewrite, inserted = insert_muxes_report(
+            SyntaxTree.fromText(print_tree(tree)),
+            "bitshrink" in fams, "ternary" in fams, "if" in fams,
+            caseMux="case" in fams,
+            binopMux="binop" in fams,
+            constForceMux="force-const" in fams,
+            binopsInConditionsOnly=binops_in_conditions_only,
+            symbolicRanges=symbolic_ranges.get(name, {}),
+            shrinkWithIntermediate=shrink_with_intermediate,
+            portDirections=child_port_directions(tree, port_directions),
+            allow=None if chosen is None else chosen.get(name, ([], {}))[0],
+            amounts={} if chosen is None else chosen.get(name, ([], {}))[1],
+            # The cutter's const priority (pc.const_priority), which the muxes
+            # reproduce: a force select gates the binop/case cuts it drops.
+            constPriority=const_priority,
+        )
+        muxed[name] = rewrite
+        inserted_by[name] = set(inserted)
+        amounts[name] = {} if chosen is None else chosen.get(name, ([], {}))[1]
+
+    # Wire the selects up the hierarchy. A cut belongs to a module DEFINITION,
+    # so every instance of a module shares one set of selects: a parent forwards
+    # one signal per (module, cut index), not one per instance. Each module
+    # therefore gains an input port for every select of every module beneath it,
+    # named pc_sel_<module>_<i>, and passes it down; a module's own selects keep
+    # the plain pc_sel<i> names. At the top that leaves one flat, uniquely named
+    # port per (module, cut) in the whole design.
+    def mux_select_count(t) -> int:
+        # Ports are always created for 0..N-1, including reserved ones, so the
+        # highest index that appears is the count.
+        nums = [int(m) for m in re.findall(r"\bpc_sel(\d+)\b", print_tree(t))]
+        return max(nums) + 1 if nums else 0
+
+    own = {n: mux_select_count(t) for n, t in muxed.items()}
+    kids = {n: [c for c in get_instantiated_modules(t) if c in muxed]
+            for n, t in muxed.items()}
+
+    fwd = forwarded_selects(muxed, kids, own)
+
+    # Rename the muxed copy so it can be elaborated next to the original: a
+    # miter instantiates both, and two definitions of one name collide. Only
+    # MUXED modules are renamed. A child that was never muxed (excluded or not
+    # a cut target) keeps its name and is shared by both hierarchies, which is
+    # correct -- it holds no cuts, so the two copies of it are identical.
+    files: dict[str, str] = {}
+    renames = {n: f"{n}{suffix}" for n in muxed} if suffix else {}
+    clashes = sorted(set(renames.values()) & {n for _, n in conc_trees})
+    if clashes:
+        raise SystemExit(
+            f"--mux-suffix {suffix!r} collides with existing module(s): {', '.join(clashes)}. "
+            "Choose another suffix."
+        )
+
+    for name, tree_ in muxed.items():
+        extra = [f"pc_sel_{m}_{i}" for m, i in fwd[name]]
+        conns = {}
+        for child in kids.get(name, []):
+            # The child's own selects bind to this module's forwarded signals;
+            # anything the child forwards in turn passes straight through.
+            pairs = [(f"pc_sel{i}", f"pc_sel_{child}_{i}") for i in range(own.get(child, 0))]
+            pairs += [(f"pc_sel_{m}_{i}", f"pc_sel_{m}_{i}") for m, i in fwd[child]]
+            if pairs:
+                conns[child] = pairs
+        if extra or conns:
+            # Wiring is keyed by the ORIGINAL child names, so it has to happen
+            # before the rename.
+            tree_ = wire_mux_hierarchy(tree_, extra, conns)
+        if renames:
+            child_renames = {c: renames[c] for c in kids.get(name, []) if c in renames}
+            tree_ = rename_module(tree_, renames[name])
+            if child_renames:
+                tree_ = rename_instance_types(tree_, child_renames)
+        muxed_path = f"{mux_dir}/{renames.get(name, name)}.sv"
+        with open(muxed_path, "w") as f:
+            f.write(print_tree(tree_))
+        files[name] = muxed_path
+    return MuxBuild(files, inserted_by, amounts, fwd, renames)
+
+
 # MARK: Module context
 @dataclass
 class ModuleCuts:
@@ -1246,12 +1362,6 @@ async def main():
                + (f" ({', '.join(sorted(fams))})" if only_families is not None else "")
                + "...")
         mux_dir = f"{output_dir}/muxed_sources"
-        os.makedirs(mux_dir, exist_ok=True)
-        muxed: dict[str, SyntaxTree] = {}
-        # Selects a control was actually emitted for, per module. The rest of
-        # 0..N-1 are reserved ports that drive nothing; the manifest reports them
-        # as `inserted: false` so no consumer mistakes one for a testable cut.
-        mux_inserted: dict[str, set[int]] = {}
         # --mux-cuts: per module, the cuts to mux and the bit-shrink amounts.
         chosen: dict[str, tuple[list[int], dict[int, int]]] | None = None
         if args.mux_cuts:
@@ -1267,100 +1377,16 @@ async def main():
                     raise SystemExit(f"--mux-cuts {n}: unknown keys {sorted(extra)}")
                 chosen[n] = ([int(i) for i in entry.get("cuts", [])],
                              {int(i): int(a) for i, a in entry.get("amounts", {}).items()})
-        mux_amounts: dict[str, dict[int, int]] = {}
-        n_muxed = 0
-        for tree, name in conc_trees:
-            # An excluded or non-target module is never cut, so it has no selects to
-            # insert -- muxing it would only burn time rebuilding a module that is
-            # kept verbatim.
-            if is_excluded(name) or not is_cut_target(name):
-                continue
-            rewrite, inserted = insert_muxes_report(
-                SyntaxTree.fromText(print_tree(tree)),
-                "bitshrink" in fams, "ternary" in fams, "if" in fams,
-                caseMux="case" in fams,
-                binopMux="binop" in fams,
-                constForceMux="force-const" in fams,
-                binopsInConditionsOnly=args.binops_in_conditions_only,
-                # Must be exactly what this module's Papercutter gets below:
-                # insert_muxes builds one internally to take the cut bands from,
-                # so a difference here is a difference in what pc_sel<N> means.
-                symbolicRanges=symbolic_ranges.get(name, {}),
-                shrinkWithIntermediate=args.shrink_with_intermediate,
-                portDirections=child_port_directions(tree, port_directions),
-                allow=None if chosen is None else chosen.get(name, ([], {}))[0],
-                amounts={} if chosen is None else chosen.get(name, ([], {}))[1],
-                # The cutter's const priority (pc.const_priority below), which the
-                # muxes reproduce: a force select gates the binop/case cuts it drops.
-                constPriority=args.const_priority,
-            )
-            muxed[name] = rewrite
-            mux_inserted[name] = set(inserted)
-            mux_amounts[name] = {} if chosen is None else chosen.get(name, ([], {}))[1]
-            n_muxed += 1
-
-        # Wire the selects up the hierarchy. A cut belongs to a module DEFINITION,
-        # so every instance of a module shares one set of selects: a parent forwards
-        # one signal per (module, cut index), not one per instance. Each module
-        # therefore gains an input port for every select of every module beneath it,
-        # named pc_sel_<module>_<i>, and passes it down; a module's own selects keep
-        # the plain pc_sel<i> names. At the top that leaves one flat, uniquely named
-        # port per (module, cut) in the whole design.
-        def mux_select_count(t) -> int:
-            # Ports are always created for 0..N-1, including reserved ones, so the
-            # highest index that appears is the count.
-            nums = [int(m) for m in re.findall(r"\bpc_sel(\d+)\b", print_tree(t))]
-            return max(nums) + 1 if nums else 0
-
-        own = {n: mux_select_count(t) for n, t in muxed.items()}
-        kids = {n: [c for c in get_instantiated_modules(t) if c in muxed]
-                for n, t in muxed.items()}
-
-        fwd = forwarded_selects(muxed, kids, own)
-
-        # Rename the muxed copy so it can be elaborated next to the original: a
-        # miter instantiates both, and two definitions of one name collide. Only
-        # MUXED modules are renamed. A child that was never muxed (excluded or not
-        # a cut target) keeps its name and is shared by both hierarchies, which is
-        # correct -- it holds no cuts, so the two copies of it are identical.
-        suffix = args.mux_suffix
-        mux_files: dict[str, str] = {}
-        renames = {n: f"{n}{suffix}" for n in muxed} if suffix else {}
-        clashes = sorted(set(renames.values()) & {n for _, n in conc_trees})
-        if clashes:
-            raise SystemExit(
-                f"--mux-suffix {suffix!r} collides with existing module(s): {', '.join(clashes)}. "
-                "Choose another suffix."
-            )
-
-        for name, tree_ in muxed.items():
-            extra = [f"pc_sel_{m}_{i}" for m, i in fwd[name]]
-            conns = {}
-            for child in kids.get(name, []):
-                # The child's own selects bind to this module's forwarded signals;
-                # anything the child forwards in turn passes straight through.
-                pairs = [(f"pc_sel{i}", f"pc_sel_{child}_{i}") for i in range(own.get(child, 0))]
-                pairs += [(f"pc_sel_{m}_{i}", f"pc_sel_{m}_{i}") for m, i in fwd[child]]
-                if pairs:
-                    conns[child] = pairs
-            if extra or conns:
-                # Wiring is keyed by the ORIGINAL child names, so it has to happen
-                # before the rename.
-                tree_ = wire_mux_hierarchy(tree_, extra, conns)
-            if renames:
-                child_renames = {c: renames[c] for c in kids.get(name, []) if c in renames}
-                tree_ = rename_module(tree_, renames[name])
-                if child_renames:
-                    tree_ = rename_instance_types(tree_, child_renames)
-            muxed_path = f"{mux_dir}/{renames.get(name, name)}.sv"
-            with open(muxed_path, "w") as f:
-                f.write(print_tree(tree_))
-            mux_files[name] = muxed_path
-
-        n_wired = sum(1 for n in muxed if fwd[n])
-        status(f"Mux rewrites complete ({n_muxed}/{len(conc_trees)} modules, "
+        mux_targets = {n for _, n in conc_trees if not is_excluded(n) and is_cut_target(n)}
+        mb = build_muxed(conc_trees, mux_targets, fams=fams, chosen=chosen, symbolic_ranges=symbolic_ranges,
+                         port_directions=port_directions,
+                         binops_in_conditions_only=args.binops_in_conditions_only,
+                         shrink_with_intermediate=args.shrink_with_intermediate,
+                         const_priority=args.const_priority, suffix=args.mux_suffix, mux_dir=mux_dir)
+        n_wired = sum(1 for n in mb.files if mb.forwarded[n])
+        status(f"Mux rewrites complete ({len(mb.files)}/{len(conc_trees)} modules, "
                f"{n_wired} wired through hierarchy"
-               + (f", renamed with suffix '{suffix}'" if renames else "") + ").")
+               + (f", renamed with suffix '{args.mux_suffix}'" if mb.renames else "") + ").")
 
     # MARK: Phase 1 -- enumerate every cut across every module.
     # Enumeration only reads the cut PLAN (pc.cut_info(): type + line per cut,
@@ -1453,7 +1479,7 @@ async def main():
 
     # MARK: Mux manifest -- the contract for whoever consumes the muxed design.
     # Written here, after enumeration, because it joins what the muxer inserted
-    # (mux_inserted, captured above) with what the cutter enumerated (cut_infos and
+    # (mb.inserted, captured above) with what the cutter enumerated (cut_infos and
     # cut_pairs, the same objects the log is written from). Anything derived by
     # convention instead -- select name to cut index, a module's `_muxed` name, two
     # cuts on one line being a pair -- has been wrong at least once.
@@ -1464,19 +1490,19 @@ async def main():
             top=top_name,
             suffix=args.mux_suffix,
             modules=modules,
-            muxed_names=renames,
-            muxed_files=mux_files,
+            muxed_names=mb.renames,
+            muxed_files=mb.files,
             golden_files=golden_files,
-            inserted=mux_inserted,
-            amounts=mux_amounts,
-            forwarded=fwd,
+            inserted=mb.inserted,
+            amounts=mb.amounts,
+            forwarded=mb.forwarded,
             base_dir=output_dir,
             # the backend registers these; a backend without them leaves both unset
             clock=getattr(args, "clock", None),
             reset=getattr(args, "reset", None),
         )
         problems = check_manifest(manifest, muxed_text={
-            name: open(path).read() for name, path in mux_files.items()})
+            name: open(path).read() for name, path in mb.files.items()})
         if problems:
             raise SystemExit("mux manifest is inconsistent:\n  " + "\n  ".join(problems))
         manifest_path = write_manifest(manifest, output_dir)
