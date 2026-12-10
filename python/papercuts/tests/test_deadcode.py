@@ -8,6 +8,8 @@ Exercises papercuts.deadcode.{analyze_dead, compute_dead_bits, prune_dead_source
   * partially-dead buses: only the dead-bit assignments go, decl + live bits stay
   * pruning iterates to a fixpoint (a removed cone exposes upstream dead code)
   * module port interface is never altered
+  * a block whose assignments all die goes away whole, with no hollow
+    `if (c) ; else begin end` left behind (DSE needs one text per design)
 
 These use no formal backend -- pruning is a pure source-to-source transform.
 """
@@ -164,6 +166,73 @@ endmodule
     assert _elaborates(out, "top")
 
 
+# --- 7. no hollow skeletons ------------------------------------------------
+def _test_no_hollow_skeleton():
+    # A cut (keep-false on the last else-if) left `else begin end`. Once c dies,
+    # the block must go entirely, exactly as it does without the cut.
+    tmpl = """
+module top(input logic clk, input logic rst, input logic a, input logic b, output logic y);
+  reg c;
+  always @(posedge clk) begin
+    if (rst) begin c <= 1'b0; end
+    else if (a) begin c <= 1'b1; end
+    %s
+  end
+  assign y = b;
+endmodule
+"""
+    cut, _ = prune_dead_source(tmpl % "else begin end", "top")
+    plain, _ = prune_dead_source(tmpl % "", "top")
+    assert "always" not in cut, f"hollow block left behind:\n{cut}"
+    assert cut == plain, "the cut and uncut designs prune to different texts"
+    assert _elaborates(cut, "top")
+
+    # An else that dies is dropped from a plain if, kept (as `else ;`) on a
+    # unique if, where a missing else would change what is a violation.
+    src = """
+module top(input logic clk, input logic a, input logic b, output logic y);
+  reg d;
+  always @(posedge clk) begin
+    if (a) begin y <= b; end else begin d <= b; end
+  end
+  always @(posedge clk) begin
+    unique if (b) begin y <= a; end else begin d <= a; end
+  end
+endmodule
+"""
+    out, _ = prune_dead_source(src, "top")
+    assert "d <=" not in out and "reg d" not in out
+    assert out.count("else") == 1 and "else ;" in out, out
+    assert _elaborates(out, "top")
+
+
+# --- 8. statement slots and source `;` print as before ---------------------
+def _test_empty_slots_unchanged():
+    # Only removable compound statements changed. An empty case item still
+    # prints `begin end` (case cuts count items) and a bare source `;` stays
+    # (cut identity is type + line).
+    src = """
+module top(input logic clk, input logic [1:0] s, input logic a, output logic y);
+  reg w;
+  always @(posedge clk) begin
+    w <= a;
+    case (s)
+      2'd0: begin y <= a; end
+      2'd1: begin end
+      default: begin ; end
+    endcase
+  end
+endmodule
+"""
+    out, _ = prune_dead_source(src, "top")
+    assert "w <=" not in out, "dead w kept, so no prune pass ran"
+    item = out[out.index("2'b1:"):].split("\n")
+    assert item[0].rstrip().endswith("begin") and item[1].strip() == "end", out
+    dflt = out[out.index("default:"):].split("\n")
+    assert dflt[0].rstrip().endswith("begin") and dflt[1].strip() == ";", out
+    assert _elaborates(out, "top")
+
+
 def run():
     _test_whole_signal()
     _test_outputs_preserved()
@@ -171,8 +240,10 @@ def run():
     _test_bit_level()
     _test_fixpoint()
     _test_ports_preserved()
+    _test_no_hollow_skeleton()
+    _test_empty_slots_unchanged()
     print("test_deadcode: OK (whole-signal, outputs kept, .* uses, bit-level, "
-          "fixpoint, ports preserved)")
+          "fixpoint, ports preserved, no hollow skeletons, empty slots unchanged)")
 
 
 if __name__ == "__main__":

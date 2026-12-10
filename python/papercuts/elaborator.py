@@ -649,14 +649,30 @@ class Emitter:
         dead = self.prune_bits.get(getattr(sym, "hierarchicalPath", None))
         return dead is not None and bits <= dead
 
-    def _stmt_all_dead(self, stmt):
+    def _stmt_all_dead(self, stmt, empty=True):
         """True if emitting ``stmt`` would produce only assignments to pruned
-        (dead) signals -- i.e. it can be dropped without losing any live logic.
-        Conservative: unknown / side-effecting statements (calls, ``$display``,
-        etc.) return False so they are always kept."""
+        (dead) signals or nothing at all (``;``, ``begin end``) -- i.e. it can be
+        dropped without losing any live logic. Conservative: unknown /
+        side-effecting statements (calls, ``$display``, etc.) return False so
+        they are always kept.
+
+        Effect-free statements count as dead so a block whose assignments die
+        goes away whole instead of leaving a hollow ``if (c) ; else begin end``:
+        the same logic with and without such a skeleton printed as two
+        different texts (HLS flow_control_loop_pipe_sequential_init_U modules,
+        where one cut set left the skeleton and another removed the block).
+        Only inside a prune pass, like the rest of this predicate.
+
+        ``empty=False`` is the old rule (some pruned assignment, nothing live),
+        for a statement slot that must be filled (`if (c) ;`, `label: ;`). It
+        keeps an empty case item printing as `begin end`, as it always did:
+        printing it as `label: ;` changed the case cuts' count, shifting the
+        cut indices of 6 freeze designs (xtea, i2c, tv80_core, ...)."""
         if (not self.prune_paths and not self.prune_bits) or stmt is None:
             return False
         k = kind(stmt)
+        if k == "Empty":
+            return empty
         if k == "ExpressionStatement":
             e = stmt.expr
             return kind(e) == "Assignment" and (
@@ -664,22 +680,22 @@ class Emitter:
             )
         if k == "List":
             subs = list(stmt.list)
-            return bool(subs) and all(self._stmt_all_dead(s) for s in subs)
+            return (empty or bool(subs)) and all(self._stmt_all_dead(s, empty) for s in subs)
         if k == "Block":
             body = getattr(stmt, "body", None)
-            return self._stmt_all_dead(body) if body is not None else False
+            return empty if body is None else self._stmt_all_dead(body, empty)
         if k == "Timed":
-            return self._stmt_all_dead(stmt.stmt)
+            return self._stmt_all_dead(stmt.stmt, empty)
         if k == "Conditional":
-            ift = self._stmt_all_dead(stmt.ifTrue)
+            ift = self._stmt_all_dead(stmt.ifTrue, empty)
             iff = getattr(stmt, "ifFalse", None)
-            return ift and (iff is None or self._stmt_all_dead(iff))
+            return ift and (iff is None or self._stmt_all_dead(iff, empty))
         if k == "Case":
-            items_dead = all(self._stmt_all_dead(it.stmt) for it in stmt.items)
+            items_dead = all(self._stmt_all_dead(it.stmt, empty) for it in stmt.items)
             dflt = getattr(stmt, "defaultCase", None)
-            return items_dead and (dflt is None or self._stmt_all_dead(dflt))
+            return items_dead and (dflt is None or self._stmt_all_dead(dflt, empty))
         if k == "ForLoop":
-            return self._stmt_all_dead(stmt.body)
+            return self._stmt_all_dead(stmt.body, empty)
         return False
 
     def _emit_member(self, m):
@@ -1089,7 +1105,7 @@ class Emitter:
         # A sub-statement that prunes to nothing: keep syntax valid where a
         # statement is required after a prefix (if/else/case-item/for), emit
         # nothing otherwise.
-        if self._stmt_all_dead(stmt):
+        if self._stmt_all_dead(stmt, empty=bool(not prefix)):
             if prefix:
                 self.emit(prefix + ";")
             return
@@ -1114,12 +1130,12 @@ class Emitter:
         k = kind(stmt)
         if k == "List":
             for s in stmt.list:
-                if self._stmt_all_dead(s):
+                if self._drop_from_list(s):
                     continue
                 self.statement(s)
         elif k == "Block":
             self._emit_stmt_body(stmt.body)
-        elif not self._stmt_all_dead(stmt):
+        elif not self._drop_from_list(stmt):
             self.statement(stmt)
 
     def statement(self, stmt):
@@ -1137,9 +1153,16 @@ class Emitter:
 
     def _stmt_List(self, stmt):
         for s in stmt.list:
-            if self._stmt_all_dead(s):
+            if self._drop_from_list(s):
                 continue
             self.statement(s)
+
+    def _drop_from_list(self, s):
+        """A statement in a list that prunes to nothing. A bare source `;` is
+        kept: it is the same in every cut set, so it makes no duplicate texts,
+        and dropping it moved line numbers (cut identity is checked by type and
+        line) in tv80_core, uart16550, i2c, nextz80 and rtfsimpleuart."""
+        return kind(s) != "Empty" and self._stmt_all_dead(s)
 
     def _stmt_Empty(self, stmt):
         self.emit(";")
@@ -1173,7 +1196,11 @@ class Emitter:
         cond = " &&& ".join(self.expr(c.expr) for c in stmt.conditions)
         self._emit_statement_open(stmt.ifTrue, prefix=f"{prefix}{check}if ({cond}) ")
         iff = getattr(stmt, "ifFalse", None)
-        if iff is None:
+        # A plain if loses an else that prunes to nothing (`else ;`). unique /
+        # priority keep it: there a missing else makes "no branch taken" a
+        # violation. ifTrue is always wrapped in begin/end by
+        # _emit_statement_open, so dropping this else cannot re-bind another.
+        if iff is None or (not check and self._stmt_all_dead(iff)):
             return
         if kind(iff) == "Conditional" and not self._stmt_all_dead(iff):
             self._stmt_Conditional(iff, prefix="else ")
