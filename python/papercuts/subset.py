@@ -30,6 +30,12 @@ Phases (each a Jasper check or a setup-only scan; all under the pipeline's -j se
                  the elaborated design by transitivity.
 The pinned cuts go on or off together: subsets with some but not all of them are NOT certified.
 
+Engines: scans and chain groups run at --jasper-engines. Step 0, a single select's step and the pin-0 check run
+UNCAPPED (set_proofgrid_max_local_jobs 0), at most UNCAPPED_JOBS of them at once. Each of them stops the run or drops
+a cut, and under a cap Jasper's proof strategy drops part of its engine list (WPF015): on nussinov step 0 (37 flops)
+proved in 3 s uncapped, while at 8 engines it proved in seconds in 2 of 11 runs and gave no verdict in the other 9
+(one of them an hour long) (2026-12-11).
+
 Errors, never a silent fallback: step 0 not proven, a check with verdict "error"/"unmapped", a proof that leans on a
 pairing it should not have (a shared select left unmapped, or an imp reset_x no base run explains), the pin-0 scan
 finding a select to pin, and the pin-0 check not proven.
@@ -248,7 +254,8 @@ class Session:
             files.append(path)
         return sorted(files)
 
-    def tcl(self, wd: str, variants: list[Variant], prove: bool, limit: "int | None") -> str:
+    def tcl(self, wd: str, variants: list[Variant], prove: bool, limit: "int | None",
+            engines: "int | None" = None) -> str:
         body = []
         for i, v in enumerate(variants):
             vd = os.path.join(wd, "designs", str(i))
@@ -264,18 +271,19 @@ class Session:
                 bbox=f" -bbox_a {self.bbox_array}" if self.bbox_array else "",
                 reset="{" + self.reset + "}", clocks=" ".join(self.clocks),
                 prove="yes" if prove else "no", limit=limit or 0))
-        return _TCL_HEAD.format(engines=self.engines) + "".join(body) + "exit\n"
+        return _TCL_HEAD.format(engines=self.engines if engines is None else engines) + "".join(body) + "exit\n"
 
 
 async def run_session(sess: Session, wd: str, variants: list[Variant], prove: bool,
-                      limit: "int | None") -> tuple[dict, str, str]:
-    """Run one Jasper session; -> (parse_session result, stdout, the jg.log path)."""
+                      limit: "int | None", engines: "int | None" = None) -> tuple[dict, str, str]:
+    """Run one Jasper session (engines: local proof jobs, None for the session's, 0 for no cap); -> (parse_session
+    result, stdout, the jg.log path)."""
     wd = os.path.abspath(wd)
     if os.path.exists(wd):
         shutil.rmtree(wd)
     os.makedirs(wd)
     with open(os.path.join(wd, "run.tcl"), "w") as f:
-        f.write(sess.tcl(wd, variants, prove, limit))
+        f.write(sess.tcl(wd, variants, prove, limit, engines))
     with open(os.path.join(wd, "variants.json"), "w") as f:
         json.dump([{"name": v.name, "cfg": v.cfg, "spec_cfg": v.spec_cfg} for v in variants], f, indent=0)
     proc = await asyncio.create_subprocess_shell(
@@ -397,10 +405,13 @@ def reachable_registers(mod: dict, selects: list[str]) -> dict:
 
 
 # MARK: the closure
+UNCAPPED_JOBS = 2   # uncapped checks at once (each takes ~28 engines); they also hold a -j slot
+
+
 @dataclass
 class Limits:
     group_s: int = 300      # a chain group not proven in it is halved
-    single_s: int = 3600    # step 0, a single select's step, and the pin-0 check
+    single_s: int = 3600    # step 0, a single select's step, and the pin-0 check (these run uncapped)
     group_size: int = 16
 
 
@@ -426,6 +437,7 @@ class Closure:
         self.n_checks = 0
         self._memo: dict[str, asyncio.Task] = {}
         self._live: list[asyncio.Task] = []  # every chain step task, for drain()
+        self._usem = asyncio.Semaphore(UNCAPPED_JOBS)
 
     def _sel(self, x: str) -> bool:
         return is_select(x, self.s.ports)
@@ -445,9 +457,16 @@ class Closure:
                                     "verdict": verdict, "elapsed": elapsed, "limit": limit, **extra}) + "\n")
 
     # one check, one scan
-    async def check(self, name: str, cfg: dict, spec_cfg: "dict | None", limit: int, why: str) -> dict:
+    async def check(self, name: str, cfg: dict, spec_cfg: "dict | None", limit: int, why: str,
+                    uncapped: bool = False) -> dict:
         """Prove imp (cfg) == spec (spec_cfg, or the elaborated design); -> the session record with "verdict" one of
-        proven / cex / inconclusive. Anything else is an error."""
+        proven / cex / inconclusive. Anything else is an error. uncapped: no engine cap (module docstring)."""
+        if uncapped:
+            async with self._usem:
+                return await self._check(name, cfg, spec_cfg, limit, why, 0)
+        return await self._check(name, cfg, spec_cfg, limit, why, None)
+
+    async def _check(self, name, cfg, spec_cfg, limit, why, engines) -> dict:
         async with self.sem:
             self.n_checks += 1
             tid = ("subset", name)
@@ -457,7 +476,7 @@ class Closure:
             verdict = None
             try:
                 res, out, jg_log = await run_session(self.s, os.path.join(self.work, name),
-                                                     [Variant(name, cfg, spec_cfg)], True, limit)
+                                                     [Variant(name, cfg, spec_cfg)], True, limit, engines)
                 r = res.get(name)
                 if r is None or r["raw"] is None:
                     verdict = "error"
@@ -469,12 +488,13 @@ class Closure:
                 if self.tracker is not None:
                     self.tracker.finish(tid, verdict, verdict == "proven")
             elapsed = round(time.time() - t0, 1)
-            self._record("check", why, verdict, elapsed, limit, {"key": name})
+            eng = self.s.engines if engines is None else engines
+            self._record("check", why, verdict, elapsed, limit, {"key": name, "engines": eng})
             if verdict not in ("proven", "cex", "inconclusive"):
                 err = (r or {}).get("err") if r else None
                 raise SubsetClosureError(f"{why}: check {name} gave {verdict!r} {err or ''} "
                                          f"(see {os.path.join(self.work, name)})")
-            return {**r, "verdict": verdict, "elapsed": elapsed, "limit": limit}
+            return {**r, "verdict": verdict, "elapsed": elapsed, "limit": limit, "engines": eng}
 
     async def scan(self, name: str, cfgs: dict[str, dict]) -> dict[str, dict]:
         """Setup only, per variant {name: cfg} against the elaborated design; sessions of many variants (Jasper's
@@ -561,11 +581,13 @@ class Closure:
         async def step(L, lo, hi) -> dict:
             cfg = cfg_of(L, hi)
             spec = None if hi == 0 else cfg_of(L, lo)
-            limit = lim.single_s if hi == 0 or hi - lo == 1 else lim.group_s
+            single = hi == 0 or hi - lo == 1
+            limit = lim.single_s if single else lim.group_s
             key = hashlib.sha1(json.dumps([cfg, spec, limit], sort_keys=True).encode()).hexdigest()[:12]
             if key not in self._memo:
                 why = "chain step 0" if hi == 0 else f"chain step {lo}-{hi}"
-                self._memo[key] = asyncio.ensure_future(self.check(f"chain/{key}", cfg, spec, limit, why))
+                self._memo[key] = asyncio.ensure_future(self.check(f"chain/{key}", cfg, spec, limit, why,
+                                                                   uncapped=single))
             r = await self._memo[key]
             shared = set(L[:lo])
             unmapped = [x for x in r["imp_unmapped"] + r["spec_unmapped"]
@@ -577,7 +599,7 @@ class Closure:
                     f"chain step {lo}-{hi} ({key}) proven, but it leans on a pairing it should not: "
                     f"shared selects unmapped {unmapped[:5]}, unexplained imp reset_x {left[:5]}")
             return {"lo": lo, "hi": hi, "key": key, "verdict": r["verdict"], "elapsed": r["elapsed"],
-                    "limit": r["limit"], "selects": L[lo:hi]}
+                    "limit": r["limit"], "engines": r.get("engines"), "selects": L[lo:hi]}
 
         L = [p for p in self.selects if p not in Pset]
         dropped: list[dict] = []
@@ -639,13 +661,14 @@ class Closure:
                                      f"between the versions")
         v1 = {**self.zero, **{p: "1" for p in P}, **{p: "free" for p in K}}
         v0 = {**self.zero, **{p: "free" for p in K}}
-        r = await self.check("pin0_check", v0, v1, self.lim.single_s, "pin-1 version == pin-0 version")
+        r = await self.check("pin0_check", v0, v1, self.lim.single_s, "pin-1 version == pin-0 version",
+                             uncapped=True)
         Kset = set(K)
         unmapped = [x for x in r["imp_unmapped"] + r["spec_unmapped"] if x.rsplit(".", 1)[-1].split("[")[0] in Kset]
         # imp names carry the top instance prefix, spec names do not
         left = sorted(x for x in r["imp_rx"]
                       if not self._sel(x) and x not in b_rx and x.split(".", 1)[-1] not in fixed1)
-        info["check"] = {"verdict": r["verdict"], "elapsed": r["elapsed"], "limit": r["limit"],
+        info["check"] = {"verdict": r["verdict"], "elapsed": r["elapsed"], "limit": r["limit"], "engines": r.get("engines"),
                          "unmapped_selects": unmapped, "unexplained_reset_x": left}
         if r["verdict"] != "proven" or unmapped or left:
             raise SubsetClosureError(f"pin-0 version not certified: {r['verdict']}"

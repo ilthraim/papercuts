@@ -135,8 +135,8 @@ class _Fake(S.Closure):
         self.reach, self.fix, self.fix_if, self.slow = set(reach), set(fix), fix_if or {}, set(slow)
         self.calls = []
 
-    async def check(self, name, cfg, spec_cfg, limit, why):
-        self.calls.append((name, limit))
+    async def check(self, name, cfg, spec_cfg, limit, why, uncapped=False):
+        self.calls.append((name, limit, uncapped))
         imp = {p for p, v in cfg.items() if v == "free"}
         spec = set() if spec_cfg is None else {p for p, v in spec_cfg.items() if v == "free"}
         new = imp - spec
@@ -176,7 +176,10 @@ def _chain_drop():
     # the proving round covers 0..len(K) with step 0 first
     assert steps[0]["hi"] == 0 and max(s["hi"] for s in steps) == len(K), steps
     # memo: no check repeated with the same settings
-    assert len({n for n, _ in f.calls}) == len(f.calls), f.calls
+    assert len({n for n, _, _ in f.calls}) == len(f.calls), f.calls
+    # step 0 and single selects run uncapped, groups at --jasper-engines
+    assert all(u == (lim == f.lim.single_s) for _, lim, u in f.calls), f.calls
+    assert {u for _, _, u in f.calls} == {True, False}, f.calls
     # step 0 failing is an error
     f = _Fake(sel)
     f.check = _step0_fails(f.check)
@@ -189,8 +192,8 @@ def _chain_drop():
 
 
 def _step0_fails(check):
-    async def c(name, cfg, spec_cfg, limit, why):
-        r = await check(name, cfg, spec_cfg, limit, why)
+    async def c(name, cfg, spec_cfg, limit, why, uncapped=False):
+        r = await check(name, cfg, spec_cfg, limit, why, uncapped)
         return {**r, "verdict": "cex"} if spec_cfg is None else r
     return c
 

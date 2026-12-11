@@ -944,7 +944,9 @@ async def main():
         "outputs/subset_closure.json. Needs -e, --method fv, the jg backend, --clock, "
         "--reset as a signal or its negation, and yosys with the slang plugin; not "
         "available with --in-situ. Uses --chain-group-limit, --chain-group-size and "
-        "--chain-retry-limit (single selects, step 0 and the pin-0 check).",
+        "--chain-retry-limit (single selects, step 0 and the pin-0 check). Scans and "
+        "groups run at --jasper-engines; single selects, step 0 and the pin-0 check run "
+        "with no engine cap, two at a time.",
     )
     parser.add_argument(
         "--subset-closure-from", default=None, metavar="DIR",
