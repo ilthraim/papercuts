@@ -39,7 +39,7 @@ from papercuts.pypercuts import (
 )
 from papercuts.repair import ChainLimits, Checker, CutSet, FinalCheckError, finalize
 from papercuts.status import StatusWriter
-from papercuts.utils import Design, Run, print_tree, set_verbose, status
+from papercuts.utils import Design, Run, clock_list, print_tree, set_verbose, status
 
 CUT_FAMILIES = ("bitshrink", "ternary", "if", "case", "binop", "force-const")
 
@@ -84,6 +84,122 @@ def forwarded_selects(modules, kids: dict[str, list[str]], own: dict[str, int]) 
     return fwd
 
 
+# MARK: Mux construction
+@dataclass
+class MuxBuild:
+    """The muxed design written by `build_muxed`, as the manifest needs it."""
+
+    files: dict[str, str]                         # module -> its muxed file
+    inserted: dict[str, set[int]]                 # module -> selects a control was emitted for
+    amounts: dict[str, dict[int, int]]            # module -> bit-shrink amounts muxed
+    forwarded: dict[str, list[tuple[str, int]]]   # module -> (module, select) it carries for those below
+    renames: dict[str, str]                       # module -> its muxed name ({} with no suffix)
+
+
+def build_muxed(conc_trees, targets: set[str], *, fams: set[str],
+                chosen: "dict[str, tuple[list[int], dict[int, int]]] | None",
+                symbolic_ranges: dict, port_directions: dict, binops_in_conditions_only: bool,
+                shrink_with_intermediate: bool, const_priority: bool, suffix: str, mux_dir: str) -> MuxBuild:
+    """Mux the `targets` modules of `conc_trees`, wire the selects up the
+    hierarchy, rename the muxed copies, and write them to `mux_dir`.
+
+    `chosen` (--mux-cuts, and the subset closure's kept set): per module, the cuts
+    to mux and their bit-shrink amounts; None muxes every cut. The cutter options
+    must be exactly what each module's Papercutter gets: insert_muxes builds one
+    internally to take the cut bands from, so a difference here is a difference in
+    what pc_sel<N> means."""
+    os.makedirs(mux_dir, exist_ok=True)
+    muxed: dict[str, SyntaxTree] = {}
+    # Selects a control was actually emitted for, per module. The rest of
+    # 0..N-1 are reserved ports that drive nothing; the manifest reports them
+    # as `inserted: false` so no consumer mistakes one for a testable cut.
+    inserted_by: dict[str, set[int]] = {}
+    amounts: dict[str, dict[int, int]] = {}
+    for tree, name in conc_trees:
+        # An excluded or non-target module is never cut, so it has no selects to
+        # insert -- muxing it would only burn time rebuilding a module that is
+        # kept verbatim.
+        if name not in targets:
+            continue
+        rewrite, inserted = insert_muxes_report(
+            SyntaxTree.fromText(print_tree(tree)),
+            "bitshrink" in fams, "ternary" in fams, "if" in fams,
+            caseMux="case" in fams,
+            binopMux="binop" in fams,
+            constForceMux="force-const" in fams,
+            binopsInConditionsOnly=binops_in_conditions_only,
+            symbolicRanges=symbolic_ranges.get(name, {}),
+            shrinkWithIntermediate=shrink_with_intermediate,
+            portDirections=child_port_directions(tree, port_directions),
+            allow=None if chosen is None else chosen.get(name, ([], {}))[0],
+            amounts={} if chosen is None else chosen.get(name, ([], {}))[1],
+            # The cutter's const priority (pc.const_priority), which the muxes
+            # reproduce: a force select gates the binop/case cuts it drops.
+            constPriority=const_priority,
+        )
+        muxed[name] = rewrite
+        inserted_by[name] = set(inserted)
+        amounts[name] = {} if chosen is None else chosen.get(name, ([], {}))[1]
+
+    # Wire the selects up the hierarchy. A cut belongs to a module DEFINITION,
+    # so every instance of a module shares one set of selects: a parent forwards
+    # one signal per (module, cut index), not one per instance. Each module
+    # therefore gains an input port for every select of every module beneath it,
+    # named pc_sel_<module>_<i>, and passes it down; a module's own selects keep
+    # the plain pc_sel<i> names. At the top that leaves one flat, uniquely named
+    # port per (module, cut) in the whole design.
+    def mux_select_count(t) -> int:
+        # Ports are always created for 0..N-1, including reserved ones, so the
+        # highest index that appears is the count.
+        nums = [int(m) for m in re.findall(r"\bpc_sel(\d+)\b", print_tree(t))]
+        return max(nums) + 1 if nums else 0
+
+    own = {n: mux_select_count(t) for n, t in muxed.items()}
+    kids = {n: [c for c in get_instantiated_modules(t) if c in muxed]
+            for n, t in muxed.items()}
+
+    fwd = forwarded_selects(muxed, kids, own)
+
+    # Rename the muxed copy so it can be elaborated next to the original: a
+    # miter instantiates both, and two definitions of one name collide. Only
+    # MUXED modules are renamed. A child that was never muxed (excluded or not
+    # a cut target) keeps its name and is shared by both hierarchies, which is
+    # correct -- it holds no cuts, so the two copies of it are identical.
+    files: dict[str, str] = {}
+    renames = {n: f"{n}{suffix}" for n in muxed} if suffix else {}
+    clashes = sorted(set(renames.values()) & {n for _, n in conc_trees})
+    if clashes:
+        raise SystemExit(
+            f"--mux-suffix {suffix!r} collides with existing module(s): {', '.join(clashes)}. "
+            "Choose another suffix."
+        )
+
+    for name, tree_ in muxed.items():
+        extra = [f"pc_sel_{m}_{i}" for m, i in fwd[name]]
+        conns = {}
+        for child in kids.get(name, []):
+            # The child's own selects bind to this module's forwarded signals;
+            # anything the child forwards in turn passes straight through.
+            pairs = [(f"pc_sel{i}", f"pc_sel_{child}_{i}") for i in range(own.get(child, 0))]
+            pairs += [(f"pc_sel_{m}_{i}", f"pc_sel_{m}_{i}") for m, i in fwd[child]]
+            if pairs:
+                conns[child] = pairs
+        if extra or conns:
+            # Wiring is keyed by the ORIGINAL child names, so it has to happen
+            # before the rename.
+            tree_ = wire_mux_hierarchy(tree_, extra, conns)
+        if renames:
+            child_renames = {c: renames[c] for c in kids.get(name, []) if c in renames}
+            tree_ = rename_module(tree_, renames[name])
+            if child_renames:
+                tree_ = rename_instance_types(tree_, child_renames)
+        muxed_path = f"{mux_dir}/{renames.get(name, name)}.sv"
+        with open(muxed_path, "w") as f:
+            f.write(print_tree(tree_))
+        files[name] = muxed_path
+    return MuxBuild(files, inserted_by, amounts, fwd, renames)
+
+
 # MARK: Module context
 @dataclass
 class ModuleCuts:
@@ -120,6 +236,7 @@ def write_papercuts_log(
     cegis: list[str] | None = None,
     joint: Run | None = None,
     final=None,
+    closure: dict | None = None,
 ) -> None:
     """Write a text summary of every papercut that was tried.
 
@@ -136,6 +253,9 @@ def write_papercuts_log(
 
     ``joint`` is the one check of the whole consolidated design under
     --method cegis-comb.
+
+    ``closure`` (--subset-closure): {cut: "free" | "pinned" | "dropped"} for the
+    kept cuts; rows gain a `closure` column ('-' for a cut not kept).
     """
     total = sum(len(m.runs) for m in modules)
     valid = sum(1 for m in modules for r in m.runs if r.valid)
@@ -146,7 +266,7 @@ def write_papercuts_log(
     for m in modules:
         if m.excluded:
             # Kept in the golden source but never cut
-            rows.append((m.name, "-", "excluded", "-", "X", "-"))
+            rows.append((m.name, "-", "excluded", "-", "X", "-", "-"))
             continue
         for run in m.runs:
             ctype, line = m.cut_infos[run.index]
@@ -159,11 +279,12 @@ def write_papercuts_log(
                 # Report number of bits removed
                 if run.valid and ctype.startswith("bitshrink") and run.shrink_amount > 1:
                     v = f"Y(-{run.shrink_amount}b)"
-            rows.append((m.name, run.index, ctype, line, v, "Y" if run.in_set else "N"))
+            rows.append((m.name, run.index, ctype, line, v, "Y" if run.in_set else "N",
+                         (closure or {}).get((m.name, run.index), "-")))
         # Cuts that are byte-identical to elaborated source should not occur, and are errored accordingly
         for idx in m.noops:
             ctype, line = m.cut_infos[idx]
-            rows.append((m.name, idx, ctype, line, "ERR", "-"))
+            rows.append((m.name, idx, ctype, line, "ERR", "-", "-"))
 
     # Column widths for aligned output (account for both sections' module names).
     mod_names = [r[0] for r in rows]
@@ -186,13 +307,16 @@ def write_papercuts_log(
         for line in cegis or []:
             f.write(f"# {line}\n")
         set_head = "  set" if cegis is not None else ""
+        closure_head = "  closure" if closure is not None else ""
         f.write(
-            f"# {'module':<{w_mod}}  {'idx':>4}  {'type':<{w_type}}  {'line':>6}  valid{set_head}\n"
+            f"# {'module':<{w_mod}}  {'idx':>4}  {'type':<{w_type}}  {'line':>6}  valid{set_head}{closure_head}\n"
         )
-        for mod, idx, ctype, line, v, s in rows:
+        for mod, idx, ctype, line, v, s, c in rows:
             set_col = f"  {s:>5}" if cegis is not None else ""
+            closure_col = f"  {c:<7}" if closure is not None else ""
             f.write(
-                f"  {mod:<{w_mod}}  {idx:>4}  {ctype:<{w_type}}  {line:>6}  {v:<5}{set_col}\n".rstrip() + "\n"
+                f"  {mod:<{w_mod}}  {idx:>4}  {ctype:<{w_type}}  {line:>6}  {v:<5}{set_col}{closure_col}\n".rstrip()
+                + "\n"
             )
 
         # Per-type success breakdown (only meaningful once checks have run). This
@@ -813,6 +937,26 @@ async def main():
         "(default: 60).",
     )
     parser.add_argument(
+        "--subset-closure", action="store_true",
+        help="After the final check, drop kept cuts until every subset of the rest is "
+        "equivalent to the original, for a design-space search over the cuts "
+        "(papercuts/subset.py). Pinned cuts go on or off together. Writes "
+        "outputs/subset_closure.json. Needs -e, --method fv, the jg backend, --clock, "
+        "--reset as a signal or its negation, and yosys with the slang plugin; not "
+        "available with --in-situ. Uses --chain-group-limit, --chain-group-size and "
+        "--chain-retry-limit (single selects, step 0 and the pin-0 check). Scans and "
+        "groups run at --jasper-engines; single selects, step 0 and the pin-0 check run "
+        "with no engine cap, two at a time.",
+    )
+    parser.add_argument(
+        "--subset-closure-from", default=None, metavar="DIR",
+        help="Run only the subset closure, on the kept cuts of an earlier run's outputs "
+        "directory (its final_check.json), without checking any cut again. Pass the "
+        "earlier run's own arguments: its elaborated design must come out identical "
+        "(the gate is then not rerun). DIR must not be ./outputs, which a run replaces. "
+        "Implies --subset-closure.",
+    )
+    parser.add_argument(
         "--cegis-ignore-initial",
         action="store_true",
         help="--method cegis-comb: build the CEGIS netlists with read_slang "
@@ -893,6 +1037,24 @@ async def main():
     if args.const_priority is None:
         args.const_priority = True
 
+    if args.subset_closure_from:
+        args.subset_closure = True
+    if args.subset_closure:
+        from papercuts import subset
+        if not args.check_equivalence:
+            parser.error("--subset-closure needs -e")
+        if args.method != "fv":
+            parser.error("--subset-closure needs --method fv")
+        if args.in_situ:
+            parser.error("--subset-closure is not available with --in-situ yet")
+        if args.backend != "jg":
+            parser.error("--subset-closure runs Jasper itself: it needs --backend jg")
+        try:
+            subset.check_options(clocks=clock_list(args.clock), reset=args.reset)
+            subset.check_yosys()
+        except subset.SubsetClosureError as e:
+            parser.error(str(e))
+
 
     backend = backend_cls.from_args(args) if args.check_equivalence else None
 
@@ -923,6 +1085,26 @@ async def main():
 
     # TODO: change this to based on the source file directory
     output_dir = "./outputs"
+
+    # --subset-closure-from: read the earlier run before ./outputs is replaced.
+    resume = None
+    if args.subset_closure_from:
+        src = args.subset_closure_from
+        if os.path.realpath(src) == os.path.realpath(output_dir):
+            parser.error(f"--subset-closure-from {src}: that is ./outputs, which this run replaces; move it aside "
+                         "first")
+        try:
+            with open(os.path.join(src, "final_check.json")) as f:
+                fc = json.load(f)
+            conc_dir = os.path.join(src, "concrete_sources")
+            conc_texts = {}
+            for fn in sorted(os.listdir(conc_dir)):
+                if fn.endswith(".sv"):
+                    with open(os.path.join(conc_dir, fn)) as f:
+                        conc_texts[fn[:-3]] = f.read()
+        except OSError as e:
+            parser.error(f"--subset-closure-from {src}: {e}")
+        resume = {"dir": src, "kept": [(m, int(i), int(a)) for m, i, a in fc["kept"]], "concrete": conc_texts}
 
     if os.path.exists(output_dir):
         # A blocking shutil.rmtree here can cost minutes on NFS: a previous run
@@ -1189,7 +1371,20 @@ async def main():
     # elaboration would silently invalidate the entire run. Vacuous under
     # --in-situ, where the canonical source IS the original (the self-check above
     # already covers that comparison), so it is skipped there.
-    if backend is not None and elab_blob_path is not None:
+    #
+    # --subset-closure-from: the earlier run's gate covers an identical elaborated
+    # design; anything else is an error (its cut indices would not be these).
+    if resume is not None:
+        now = {name: print_tree(tree) for tree, name in conc_trees}
+        diff = sorted(set(now) ^ set(resume["concrete"])
+                      | {n for n in set(now) & set(resume["concrete"]) if now[n] != resume["concrete"][n]})
+        if diff:
+            raise SystemExit(f"--subset-closure-from {resume['dir']}: the elaborated design differs from that "
+                             f"run's concrete_sources ({', '.join(diff[:10])}); rerun with that run's arguments "
+                             "and papercuts version")
+        fv_gate_result = f"CARRIED OVER from {resume['dir']} (identical elaborated design)"
+        status(f"Elaborated design identical to {resume['dir']}: its gate applies.")
+    elif backend is not None and elab_blob_path is not None:
         status("FV gate: verifying elaborated design == original...")
         gate_dir = f"{elab_dir}/fv"
         os.makedirs(gate_dir, exist_ok=True)
@@ -1246,12 +1441,6 @@ async def main():
                + (f" ({', '.join(sorted(fams))})" if only_families is not None else "")
                + "...")
         mux_dir = f"{output_dir}/muxed_sources"
-        os.makedirs(mux_dir, exist_ok=True)
-        muxed: dict[str, SyntaxTree] = {}
-        # Selects a control was actually emitted for, per module. The rest of
-        # 0..N-1 are reserved ports that drive nothing; the manifest reports them
-        # as `inserted: false` so no consumer mistakes one for a testable cut.
-        mux_inserted: dict[str, set[int]] = {}
         # --mux-cuts: per module, the cuts to mux and the bit-shrink amounts.
         chosen: dict[str, tuple[list[int], dict[int, int]]] | None = None
         if args.mux_cuts:
@@ -1267,100 +1456,16 @@ async def main():
                     raise SystemExit(f"--mux-cuts {n}: unknown keys {sorted(extra)}")
                 chosen[n] = ([int(i) for i in entry.get("cuts", [])],
                              {int(i): int(a) for i, a in entry.get("amounts", {}).items()})
-        mux_amounts: dict[str, dict[int, int]] = {}
-        n_muxed = 0
-        for tree, name in conc_trees:
-            # An excluded or non-target module is never cut, so it has no selects to
-            # insert -- muxing it would only burn time rebuilding a module that is
-            # kept verbatim.
-            if is_excluded(name) or not is_cut_target(name):
-                continue
-            rewrite, inserted = insert_muxes_report(
-                SyntaxTree.fromText(print_tree(tree)),
-                "bitshrink" in fams, "ternary" in fams, "if" in fams,
-                caseMux="case" in fams,
-                binopMux="binop" in fams,
-                constForceMux="force-const" in fams,
-                binopsInConditionsOnly=args.binops_in_conditions_only,
-                # Must be exactly what this module's Papercutter gets below:
-                # insert_muxes builds one internally to take the cut bands from,
-                # so a difference here is a difference in what pc_sel<N> means.
-                symbolicRanges=symbolic_ranges.get(name, {}),
-                shrinkWithIntermediate=args.shrink_with_intermediate,
-                portDirections=child_port_directions(tree, port_directions),
-                allow=None if chosen is None else chosen.get(name, ([], {}))[0],
-                amounts={} if chosen is None else chosen.get(name, ([], {}))[1],
-                # The cutter's const priority (pc.const_priority below), which the
-                # muxes reproduce: a force select gates the binop/case cuts it drops.
-                constPriority=args.const_priority,
-            )
-            muxed[name] = rewrite
-            mux_inserted[name] = set(inserted)
-            mux_amounts[name] = {} if chosen is None else chosen.get(name, ([], {}))[1]
-            n_muxed += 1
-
-        # Wire the selects up the hierarchy. A cut belongs to a module DEFINITION,
-        # so every instance of a module shares one set of selects: a parent forwards
-        # one signal per (module, cut index), not one per instance. Each module
-        # therefore gains an input port for every select of every module beneath it,
-        # named pc_sel_<module>_<i>, and passes it down; a module's own selects keep
-        # the plain pc_sel<i> names. At the top that leaves one flat, uniquely named
-        # port per (module, cut) in the whole design.
-        def mux_select_count(t) -> int:
-            # Ports are always created for 0..N-1, including reserved ones, so the
-            # highest index that appears is the count.
-            nums = [int(m) for m in re.findall(r"\bpc_sel(\d+)\b", print_tree(t))]
-            return max(nums) + 1 if nums else 0
-
-        own = {n: mux_select_count(t) for n, t in muxed.items()}
-        kids = {n: [c for c in get_instantiated_modules(t) if c in muxed]
-                for n, t in muxed.items()}
-
-        fwd = forwarded_selects(muxed, kids, own)
-
-        # Rename the muxed copy so it can be elaborated next to the original: a
-        # miter instantiates both, and two definitions of one name collide. Only
-        # MUXED modules are renamed. A child that was never muxed (excluded or not
-        # a cut target) keeps its name and is shared by both hierarchies, which is
-        # correct -- it holds no cuts, so the two copies of it are identical.
-        suffix = args.mux_suffix
-        mux_files: dict[str, str] = {}
-        renames = {n: f"{n}{suffix}" for n in muxed} if suffix else {}
-        clashes = sorted(set(renames.values()) & {n for _, n in conc_trees})
-        if clashes:
-            raise SystemExit(
-                f"--mux-suffix {suffix!r} collides with existing module(s): {', '.join(clashes)}. "
-                "Choose another suffix."
-            )
-
-        for name, tree_ in muxed.items():
-            extra = [f"pc_sel_{m}_{i}" for m, i in fwd[name]]
-            conns = {}
-            for child in kids.get(name, []):
-                # The child's own selects bind to this module's forwarded signals;
-                # anything the child forwards in turn passes straight through.
-                pairs = [(f"pc_sel{i}", f"pc_sel_{child}_{i}") for i in range(own.get(child, 0))]
-                pairs += [(f"pc_sel_{m}_{i}", f"pc_sel_{m}_{i}") for m, i in fwd[child]]
-                if pairs:
-                    conns[child] = pairs
-            if extra or conns:
-                # Wiring is keyed by the ORIGINAL child names, so it has to happen
-                # before the rename.
-                tree_ = wire_mux_hierarchy(tree_, extra, conns)
-            if renames:
-                child_renames = {c: renames[c] for c in kids.get(name, []) if c in renames}
-                tree_ = rename_module(tree_, renames[name])
-                if child_renames:
-                    tree_ = rename_instance_types(tree_, child_renames)
-            muxed_path = f"{mux_dir}/{renames.get(name, name)}.sv"
-            with open(muxed_path, "w") as f:
-                f.write(print_tree(tree_))
-            mux_files[name] = muxed_path
-
-        n_wired = sum(1 for n in muxed if fwd[n])
-        status(f"Mux rewrites complete ({n_muxed}/{len(conc_trees)} modules, "
+        mux_targets = {n for _, n in conc_trees if not is_excluded(n) and is_cut_target(n)}
+        mb = build_muxed(conc_trees, mux_targets, fams=fams, chosen=chosen, symbolic_ranges=symbolic_ranges,
+                         port_directions=port_directions,
+                         binops_in_conditions_only=args.binops_in_conditions_only,
+                         shrink_with_intermediate=args.shrink_with_intermediate,
+                         const_priority=args.const_priority, suffix=args.mux_suffix, mux_dir=mux_dir)
+        n_wired = sum(1 for n in mb.files if mb.forwarded[n])
+        status(f"Mux rewrites complete ({len(mb.files)}/{len(conc_trees)} modules, "
                f"{n_wired} wired through hierarchy"
-               + (f", renamed with suffix '{suffix}'" if renames else "") + ").")
+               + (f", renamed with suffix '{args.mux_suffix}'" if mb.renames else "") + ").")
 
     # MARK: Phase 1 -- enumerate every cut across every module.
     # Enumeration only reads the cut PLAN (pc.cut_info(): type + line per cut,
@@ -1453,7 +1558,7 @@ async def main():
 
     # MARK: Mux manifest -- the contract for whoever consumes the muxed design.
     # Written here, after enumeration, because it joins what the muxer inserted
-    # (mux_inserted, captured above) with what the cutter enumerated (cut_infos and
+    # (mb.inserted, captured above) with what the cutter enumerated (cut_infos and
     # cut_pairs, the same objects the log is written from). Anything derived by
     # convention instead -- select name to cut index, a module's `_muxed` name, two
     # cuts on one line being a pair -- has been wrong at least once.
@@ -1464,19 +1569,19 @@ async def main():
             top=top_name,
             suffix=args.mux_suffix,
             modules=modules,
-            muxed_names=renames,
-            muxed_files=mux_files,
+            muxed_names=mb.renames,
+            muxed_files=mb.files,
             golden_files=golden_files,
-            inserted=mux_inserted,
-            amounts=mux_amounts,
-            forwarded=fwd,
+            inserted=mb.inserted,
+            amounts=mb.amounts,
+            forwarded=mb.forwarded,
             base_dir=output_dir,
             # the backend registers these; a backend without them leaves both unset
             clock=getattr(args, "clock", None),
             reset=getattr(args, "reset", None),
         )
         problems = check_manifest(manifest, muxed_text={
-            name: open(path).read() for name, path in mux_files.items()})
+            name: open(path).read() for name, path in mb.files.items()})
         if problems:
             raise SystemExit("mux manifest is inconsistent:\n  " + "\n  ".join(problems))
         manifest_path = write_manifest(manifest, output_dir)
@@ -1542,6 +1647,18 @@ async def main():
             output_dir=output_dir, results_path=results_path, log_path=log_path,
             fv_gate=fv_gate_result, prune_stats=prune_stats,
         )
+        tracker.set_phase("done")
+        return
+
+    closure_args = dict(modules=modules, conc_trees=conc_trees, only_families=only_families,
+                        symbolic_ranges=symbolic_ranges, port_directions=port_directions, ctree_dir=ctree_dir,
+                        output_dir=output_dir, top_name=top_name, backend=backend, results_path=results_path,
+                        tracker=tracker)
+    if resume is not None:
+        # --subset-closure-from: no cut is checked again; the closure runs on that run's kept set.
+        await subset_closure_phase(args, kept={(m, i): a for m, i, a in resume["kept"]},
+                                   semaphore=asyncio.Semaphore(args.max_jobs), source=resume["dir"],
+                                   **closure_args)
         tracker.set_phase("done")
         return
 
@@ -1756,7 +1873,124 @@ async def main():
     status(f"Final design PROVEN by {how}: {len(final.kept)} of {len(cuts_on)} proven cuts kept"
            + (f", dropped {', '.join(f'{m}#{i}' for (m, i), _ in final.dropped)}" if final.dropped else ""))
 
+    # MARK: Phase 4 -- subset closure (--subset-closure), on the kept set.
+    if args.subset_closure:
+        states = await subset_closure_phase(args, kept=kept, semaphore=semaphore, source="this run",
+                                            **closure_args)
+        write_papercuts_log(log_path, modules, checked=True, fv_gate=fv_gate_result, prune_stats=prune_stats,
+                            final=final, closure=states)
+
     tracker.set_phase("done")
+
+
+# MARK: subset closure
+async def subset_closure_phase(args, *, kept: dict, modules, conc_trees, only_families, symbolic_ranges,
+                               port_directions, ctree_dir, output_dir, top_name, backend, results_path, tracker,
+                               semaphore, source: str) -> dict:
+    """Mux the kept cuts, run papercuts.subset on them, and write outputs/subset_closure.json. Returns {cut: "free" |
+    "pinned" | "dropped"} for papercuts.log. Any closure error ends the run (after writing what is known)."""
+    from papercuts import subset
+    fams = only_families if only_families is not None else set(CUT_FAMILIES)
+    by_mod = {m.name: m for m in modules}
+    for m, i in kept:
+        mod = by_mod.get(m)
+        if mod is None or mod.excluded or not 0 <= i < len(mod.cut_infos):
+            raise SystemExit(f"FATAL: subset closure: kept cut {m}#{i} is not a cut of this run")
+    order = sorted(kept, key=lambda k: ([m.name for m in modules].index(k[0]), k[1]))
+
+    def ctype(k):
+        return by_mod[k[0]].cut_infos[k[1]][0]
+
+    chosen: dict[str, tuple[list[int], dict[int, int]]] = {}
+    for m, i in order:
+        cuts, amts = chosen.setdefault(m, ([], {}))
+        cuts.append(i)
+        if ctype((m, i)).startswith("bitshrink"):
+            amts[i] = kept[(m, i)]
+    sub_dir = f"{output_dir}/subset"
+    status(f"Subset closure: muxing the {len(kept)} kept cuts...")
+    suffix = "_muxed"
+    mb = build_muxed(conc_trees, {m.name for m in modules if not m.excluded}, fams=fams, chosen=chosen,
+                     symbolic_ranges=symbolic_ranges, port_directions=port_directions,
+                     binops_in_conditions_only=args.binops_in_conditions_only,
+                     shrink_with_intermediate=args.shrink_with_intermediate,
+                     const_priority=args.const_priority, suffix=suffix, mux_dir=f"{sub_dir}/muxed_sources")
+    golden_files = {mod.name: f"{ctree_dir}/{mod.name}.sv" for mod in modules}
+    manifest = build_manifest(mode="elaborated", top=top_name, suffix=suffix, modules=modules,
+                              muxed_names=mb.renames, muxed_files=mb.files, golden_files=golden_files,
+                              inserted=mb.inserted, amounts=mb.amounts, forwarded=mb.forwarded,
+                              base_dir=output_dir, clock=args.clock, reset=args.reset)
+    problems = check_manifest(manifest, muxed_text={n: open(p).read() for n, p in mb.files.items()})
+    if problems:
+        raise SystemExit("FATAL: subset closure: mux manifest is inconsistent:\n  " + "\n  ".join(problems))
+    with open(f"{sub_dir}/mux_manifest.json", "w") as f:
+        json.dump(manifest, f, indent=1)
+    ports = subset.top_ports(manifest)
+    port_of = {(m, i): p for p, (m, i, _) in ports.items()}
+    cut_of = {p: k for k, p in port_of.items()}
+    selects = []
+    for k in order:
+        p = port_of.get(k)
+        if p is None or not ports[p][2]:
+            raise SystemExit(f"FATAL: subset closure: kept cut {k[0]}#{k[1]} ({ctype(k)}) has no select in the "
+                             "muxed design")
+        selects.append(p)
+
+    reset_name, reset_active = subset.check_options(clocks=clock_list(args.clock), reset=args.reset)
+    sess = subset.Session(manifest=manifest, base_dir=output_dir, golden_files=sorted(golden_files.values()),
+                          clocks=clock_list(args.clock), reset=args.reset, bbox_array=backend.bbox_array,
+                          engines=backend.engines)
+    limits = subset.Limits(group_s=args.chain_group_limit, single_s=args.chain_retry_limit,
+                           group_size=args.chain_group_size)
+    closure = subset.Closure(sess, selects, work_dir=sub_dir, semaphore=semaphore, jobs=args.max_jobs,
+                             limits=limits, reset_name=reset_name, reset_active=reset_active,
+                             results_path=results_path, tracker=tracker, log=status)
+
+    def desc(p):
+        m, i = cut_of[p]
+        t, line = by_mod[m].cut_infos[i]
+        return {"module": m, "idx": i, "type": t, "line": line, "amount": kept[(m, i)], "select": p}
+
+    out = {"version": 1, "source": source, "repaired_set": len(kept),
+           "limits": {"group_s": limits.group_s, "single_s": limits.single_s, "group_size": limits.group_size,
+                      "engines": backend.engines}}
+    path = f"{output_dir}/subset_closure.json"
+    tracker.set_phase("subset")
+    status(f"Subset closure: {len(selects)} selects...")
+    t0 = time.time()
+    try:
+        res = await closure.run()
+    except subset.SubsetClosureError as e:
+        await closure.drain()
+        out.update(error=str(e), checks=closure.n_checks, elapsed_s=round(time.time() - t0, 1))
+        with open(path, "w") as f:
+            json.dump(out, f, indent=1)
+        raise SystemExit(f"FATAL: subset closure: {e}. See {sub_dir} and {path}.")
+    await closure.drain()
+    multi = len(res.pinned) > 1
+    out.update({
+        "pinned": [desc(p) for p in res.pinned],
+        "kept": [desc(p) for p in res.kept],
+        "dropped": [{**desc(d["select"]), **{k: v for k, v in d.items() if k != "select"}} for d in res.dropped],
+        "versions": {
+            "pin1": {"pinned_value": 1, "certifies": "every subset of kept, with every pinned cut",
+                     "by": "chain from the elaborated design"},
+            "pin0": {"pinned_value": 0, "certifies": "every subset of kept, with no pinned cut",
+                     "by": "pin-1 version == pin-0 version, kept free" if res.pinned
+                     else "identical to pin1 (nothing pinned)"}},
+        "not_certified": "subsets with some but not all of the pinned cuts" if multi else None,
+        "checks": closure.n_checks, "elapsed_s": round(time.time() - t0, 1),
+        "details": res.info,
+    })
+    with open(path, "w") as f:
+        json.dump(out, f, indent=1)
+    status(f"Subset closure CERTIFIED: {len(res.kept)} free + {len(res.pinned)} pinned of {len(kept)} kept cuts"
+           + (f", dropped {', '.join(d['select'] for d in res.dropped)}" if res.dropped else "")
+           + f". Written to {path}")
+    states = {cut_of[p]: "free" for p in res.kept}
+    states.update({cut_of[p]: "pinned" for p in res.pinned})
+    states.update({cut_of[d["select"]]: "dropped" for d in res.dropped})
+    return states
 
 
 if __name__ == "__main__":
