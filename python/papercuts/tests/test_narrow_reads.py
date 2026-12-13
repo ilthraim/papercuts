@@ -64,6 +64,33 @@ endmodule
 """
 
 
+# Ascending ranges: a cut drops the MSB, which is the LEFT (low-index) end, so
+# [0:7] narrows to [k:7] and every kept bit keeps its index.
+ASRC = """
+module m (input logic [0:7] a, input logic signed [0:7] sa,
+          output logic [0:9] y_cat, output logic y_and, output logic signed [0:9] y_sum,
+          output logic [0:3] y_dead, output logic [0:3] y_clamp, output logic [0:2] y_kept,
+          output logic [0:12] y_pk, output logic [0:7] y_whole);
+    logic [0:7] x;
+    logic signed [0:7] sx;
+    logic [0:2][0:3] pk;
+    assign x = a;
+    assign sx = sa;
+    assign pk[0] = a[0:3];
+    assign pk[1] = a[4:7];
+    assign pk[2] = a[2:5];
+    assign y_cat = {x, 2'b01};
+    assign y_and = &x;
+    assign y_sum = sx + 10'sd1;
+    assign y_dead = {x[0], x[0:1], 1'b1};
+    assign y_clamp = x[0:3];
+    assign y_kept = x[5:7];
+    assign y_pk = {pk, 1'b1};
+    assign y_whole = x;
+endmodule
+"""
+
+
 def _errors(text):
     comp = ast.Compilation()
     comp.addSyntaxTree(SyntaxTree.fromText(text))
@@ -119,8 +146,31 @@ def run():
     kinds = sorted({x for g in gaps.values() for x in g})
     assert kinds == ["inner-dimension write: pk", "variable select: v"], gaps
     assert len(gaps) == 4, gaps
+    aproved = _ascending()
     print(f"  test_narrow_reads: OK ({proved} narrow cuts == their intermediate-wire cuts by yosys; "
-          f"variable select and reshaping inner-dimension write reported as gaps)")
+          f"variable select and reshaping inner-dimension write reported as gaps; {aproved} ascending cuts, "
+          f"no gap)")
+
+
+def _ascending() -> int:
+    narrow = Papercutter(SyntaxTree.fromText(ASRC))
+    wire = Papercutter(SyntaxTree.fromText(ASRC), shrink_with_intermediate=True)
+    info = narrow.cut_info()
+    assert info == wire.cut_info()
+    shrinks = [i for i, (kind, _) in enumerate(info) if kind == "bitshrink"]
+    assert len(shrinks) == 4, info  # x, sx, and both dimensions of pk
+    proved = 0
+    for i in shrinks:
+        for amount in (1, 3):
+            nt = narrow.cut_index_text([i], {i: amount})
+            assert not narrow.narrow_gaps(), (i, amount, narrow.narrow_gaps(), nt)
+            assert not _errors(nt), (_errors(nt), nt)
+            assert _equivalent(nt, wire.cut_index_text([i], {i: amount})), \
+                f"ascending cut {i} amount {amount}: narrow != intermediate\n{nt}"
+            proved += 1
+    x3 = " ".join(narrow.cut_index_text([shrinks[0]], {shrinks[0]: 3}).split())
+    assert "logic [3:7] x;" in x3, x3  # the left (MSB) end goes; kept bits keep their index
+    return proved
 
 
 if __name__ == "__main__":

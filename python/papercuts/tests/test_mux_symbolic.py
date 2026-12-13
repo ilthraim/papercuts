@@ -56,6 +56,10 @@ CHILD = """module child #(parameter W = 4) (input logic clk, input logic [W-1:0]
 endmodule
 """
 GAP_CHILD = CHILD.replace("assign f = x[0];", "assign f = x[3];")
+ASC_CHILD = (CHILD.replace("wire [W-1:0] x;", "wire [0:W-1] x;").replace("logic [W-1:0] r;", "logic [0:W-1] r;")
+             .replace("wire signed [W-1:0] s;", "wire signed [0:W-1] s;"))
+MD_CHILD = CHILD.replace("    wire [W-1:0] x;", "    wire [W-1:0] x;\n    logic [W-1:0][1:0] m;").replace(
+    "    assign y = x | r;", "    assign m = {x, x};\n    assign y = x | r | m[0];")
 
 PARENT = """module top (input logic clk, input logic [5:0] a, input logic [5:0] b,
             output logic [3:0] y4, output logic [7:0] z4, output logic signed [4:0] q4, output logic f4,
@@ -96,6 +100,51 @@ def _equal(tmp, cut_child: str, muxed_child: str, on: set, nsel: int) -> bool:
     return r.returncode == 0
 
 
+def _subsets(tmp, child: str, decl: str) -> int:
+    """Every bit-shrink select of `child` (x, r, s) inserted; 16 subsets mux == narrow cut in both instances.
+    `decl` is the narrowed declaration's range text for a 1-bit cut, e.g. `[(W-1)-1:0]`."""
+    rng = _ranges(tmp, child)
+    pc = Papercutter(SyntaxTree.fromText(child), symbolic_ranges=rng)
+    info = pc.cut_info()
+    n = len(info)
+    bs = [i for i, (k, _) in enumerate(info) if k == "bitshrink"]
+    assert len(bs) == 3, info  # x, r, s (ports are not bit-shrink targets)
+    _, inserted = insert_muxes_report(SyntaxTree.fromText(child), True, True, True, caseMux=True,
+                                      binopMux=True, constForceMux=True, symbolicRanges=rng)
+    assert set(bs) <= set(inserted), (sorted(set(bs) - set(inserted)), info)
+
+    # name the cuts by the declaration they narrow
+    def target(i):
+        t = pc.cut_index_text([i], {})
+        for sig in ("x", "r", "s"):
+            if re.search(re.escape(decl) + rf"\s+{sig}\b", t):
+                return sig
+        return None
+    names = {i: target(i) for i in bs}
+    by = {v: k for k, v in names.items() if v}
+    assert set(by) == {"x", "r", "s"}, (names, [pc.cut_index_text([i], {}) for i in bs][0])
+    S = sorted(by.values())
+    A = {by["x"]: 3, by["r"]: 2, by["s"]: 1}  # x: the W=4 instance keeps one bit, W=6 three
+
+    muxed_tree, ins = insert_muxes_report(SyntaxTree.fromText(child), True, True, True, caseMux=True,
+                                          binopMux=True, constForceMux=True, symbolicRanges=rng,
+                                          allow=S, amounts=A)
+    assert sorted(ins) == S, (ins, S)
+    muxed = print_tree(muxed_tree)
+    assert not re.search(r"(wire|logic)( signed)? \[(\(W-1\)-\d+:0|[1-9]\d*:W-1)\]", muxed), muxed  # none narrowed
+
+    rnd = random.Random(5)
+    subsets = [[], S] + [[i] for i in S]
+    while len(subsets) < 16:
+        subsets.append([i for i in S if rnd.random() < 0.5])
+    for t in subsets:
+        cut = pc.cut_index_text(sorted(t), {i: A[i] for i in t})
+        assert not pc.narrow_gaps(), (t, pc.narrow_gaps())
+        assert _equal(tmp, cut, muxed, set(t), n), f"subset {t}: muxed != cut\n{cut}\n{muxed}"
+    assert any(not _equal(tmp, child, muxed, {i}, n) for i in S), "miter proves anything"
+    return len(subsets)
+
+
 def run():
     if not shutil.which("yosys"):
         raise AssertionError("test_mux_symbolic needs yosys with the slang plugin")
@@ -103,52 +152,34 @@ def run():
     try:
         rng = _ranges(tmp, CHILD)
         assert rng["x"] == [(3, 0)] and rng["s"] == [(3, 0)], rng  # the narrowest instance
-        pc = Papercutter(SyntaxTree.fromText(CHILD), symbolic_ranges=rng)
-        info = pc.cut_info()
-        n = len(info)
-        bs = [i for i, (k, _) in enumerate(info) if k == "bitshrink"]
-        assert len(bs) == 3, info  # x, r, s (ports are not bit-shrink targets)
-        _, inserted = insert_muxes_report(SyntaxTree.fromText(CHILD), True, True, True, caseMux=True,
-                                          binopMux=True, constForceMux=True, symbolicRanges=rng)
-        assert set(bs) <= set(inserted), (sorted(set(bs) - set(inserted)), info)
+        n_desc = _subsets(tmp, CHILD, "[(W-1)-1:0]")
+        # ascending: the MSB is the literal left end, so [0:W-1] narrows to [1:W-1]; x[0] is a
+        # dropped bit in every instance (the cut reads it as 0, no gap)
+        n_asc = _subsets(tmp, ASC_CHILD, "[1:W-1]")
 
-        # name the cuts by the declaration they narrow
-        def target(i):
-            t = pc.cut_index_text([i], {})
-            for sig in ("x", "r", "s"):
-                if re.search(rf"\[\(W-1\)-1:0\]\s+{sig}\b", t):
-                    return sig
-            return None
-        names = {i: target(i) for i in bs}
-        by = {v: k for k, v in names.items() if v}
-        assert set(by) == {"x", "r", "s"}, names
-        S = sorted(by.values())
-        A = {by["x"]: 3, by["r"]: 2, by["s"]: 1}  # x: the W=4 instance keeps one bit, W=6 three
-
-        muxed_tree, ins = insert_muxes_report(SyntaxTree.fromText(CHILD), True, True, True, caseMux=True,
-                                              binopMux=True, constForceMux=True, symbolicRanges=rng,
-                                              allow=S, amounts=A)
-        assert sorted(ins) == S, (ins, S)
-        muxed = print_tree(muxed_tree)
-        assert not re.search(r"(wire|logic)( signed)? \[\(W-1\)-\d+:0\]", muxed), muxed  # no declaration narrowed
-
-        rnd = random.Random(5)
-        subsets = [[], S] + [[i] for i in S]
-        while len(subsets) < 16:
-            subsets.append([i for i in S if rnd.random() < 0.5])
-        for t in subsets:
-            cut = pc.cut_index_text(sorted(t), {i: A[i] for i in t})
-            assert not pc.narrow_gaps(), (t, pc.narrow_gaps())
-            assert _equal(tmp, cut, muxed, set(t), n), f"subset {t}: muxed != cut\n{cut}\n{muxed}"
-        assert any(not _equal(tmp, CHILD, muxed, {i}, n) for i in S), "miter proves anything"
-
-        # a constant select into the bits only the narrowest instance drops
+        # a constant select into the bits only the narrowest instance drops (descending)
         grng = _ranges(tmp, GAP_CHILD)
         gpc = Papercutter(SyntaxTree.fromText(GAP_CHILD), symbolic_ranges=grng)
         gx = next(i for i in range(len(gpc.cut_info())) if gpc.cut_info()[i][0] == "bitshrink"
                   and re.search(r"\[\(W-1\)-1:0\]\s+x\b", gpc.cut_index_text([i], {})))
         gpc.cut_index_text([gx], {gx: 1})
         assert "symbolic select: x" in gpc.narrow_gaps(), gpc.narrow_gaps()
+
+        # a multi-dimensional parameterized range: a chosen cut on it is an error, an unchosen one is left alone
+        mrng = _ranges(tmp, MD_CHILD)
+        mpc = Papercutter(SyntaxTree.fromText(MD_CHILD), symbolic_ranges=mrng)
+        # the bit-shrinks of m: the ones whose cut rewrites its declaration
+        md = [i for i, (k, _) in enumerate(mpc.cut_info()) if k == "bitshrink"
+              and "logic [W-1:0][1:0] m;" not in mpc.cut_index_text([i], {})]
+        assert md, mpc.cut_info()
+        try:
+            insert_muxes_report(SyntaxTree.fromText(MD_CHILD), True, True, True, symbolicRanges=mrng, allow=md[:1])
+        except RuntimeError as e:
+            assert "multi-dimensional parameterized range: m" in str(e), e
+        else:
+            raise AssertionError("a chosen bit-shrink of a multi-dimensional parameterized range was muxed")
+        others = [i for i, (k, _) in enumerate(mpc.cut_info()) if i not in md]
+        insert_muxes_report(SyntaxTree.fromText(MD_CHILD), True, True, True, symbolicRanges=mrng, allow=others)
 
         # the pipeline, in situ
         for name, text in (("top.sv", PARENT), ("child.sv", CHILD)):
@@ -162,8 +193,9 @@ def run():
         assert cb and all(c["inserted"] for c in cb), cb
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    print(f"  test_mux_symbolic: OK ({len(subsets)} subsets of [W-1:0] shrinks == their narrow cut in a W=4 and a "
-          f"W=6 instance, by yosys; symbolic select gap; in-situ -m inserts every child bit-shrink)")
+    print(f"  test_mux_symbolic: OK ({n_desc} subsets of [W-1:0] and {n_asc} of [0:W-1] shrinks == their narrow "
+          f"cut in a W=4 and a W=6 instance, by yosys; symbolic select gap; multi-dimensional parameterized "
+          f"cut rejected; in-situ -m inserts every child bit-shrink)")
 
 
 if __name__ == "__main__":

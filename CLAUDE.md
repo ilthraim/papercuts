@@ -389,22 +389,35 @@ Other things worth knowing:
   expressed is reported by `Papercutter.narrow_gaps()`, not approximated: variable
   select into a narrowed dim, narrowed operand of an LHS concat, constant select
   into dropped bits of a signed signal, whole-vector write past a narrowed inner
-  dim, ascending narrowed dims, parameterized dims other than a lone descending
-  one, and a constant select into the bits a parameterized dim drops in its
-  NARROWEST instance ("symbolic select": the cutter zero-fills by that width, a
-  wider instance keeps them). Freeze designs (elaborated): 74 of 8,586 bitshrink
-  cuts have a gap. `test_narrow_reads.py` proves narrow == intermediate by yosys.
-- **Parameterized ranges (in situ).** A lone descending `[T:R]` with a symbolic
-  T (all 1,446 parameterized signals of the freeze designs) is built symbolically
-  by `describeDims`, for the narrow cut's read template and the mux alike:
-  `{(s ? fill : x[(T):(T)-(k-1)]), x[(T)-k:R]}`, positions named from the top so
-  the value is right in every instance whatever W it has; the drop k is clamped
-  by the narrowest instance (`symbolic_ranges`), as the cut's `[(T)-k:R]`
-  declaration is. Before, such a select was inert and the narrow cut read the
-  signal at its narrowed width (a read gap), so this CHANGES the in-situ cut text
-  of those cuts. Constant packed selects on it are not muxed at read sites
-  (`muxedSelectValue`); the companion path covers them. `test_mux_symbolic.py`
-  (W=4 and W=6 instances, by yosys).
+  dim, a multi-dimensional parameterized declaration, and a constant select into
+  the bits a descending parameterized dim drops in its NARROWEST instance
+  ("symbolic select": the cutter zero-fills by that width, a wider instance keeps
+  them). Freeze designs (elaborated): 74 of 8,586 bitshrink cuts had a gap before
+  ascending ranges were fixed. `test_narrow_reads.py` proves narrow ==
+  intermediate by yosys, ascending ranges included.
+- **A cut drops the MSB end, which is the LEFT bound in either direction**
+  (`narrowLiteral`): `[7:0]` -> `[5:0]`, `[0:7]` -> `[2:7]`, so every kept bit
+  keeps its index and the read template and constant-select rewrite apply to
+  ascending ranges too. Until 2026-12-13 an ascending range narrowed at its right
+  end (`[0:7]` -> `[0:5]`), renaming every kept bit, and its reads were gaps; the
+  paper-freeze cut text of ascending bit-shrinks (des, des3, cavlc,
+  bubblesortmodule) is that older form. `rewriteNarrowedSelect` drops above the
+  kept indices for a descending dim and below them for an ascending one.
+- **Parameterized ranges (in situ).** A parameterized range that is a signal's
+  only packed dimension (all 1,446 parameterized signals of the freeze designs;
+  enumerated as a descending `[T:R]` with T symbolic, or an ascending `[L:T]`) is
+  built symbolically by `describeDims`, for the narrow cut's read template and the
+  mux alike: positions are named from the MSB (left) end for the top part and
+  from the right bound for position 0, e.g. `{(s ? fill : x[(T):(T)-(k-1)]),
+  x[(T)-k:R]}`, so the value is right in every instance whatever W it has; the
+  drop k is clamped by the narrowest instance (`symbolic_ranges`), as the cut's
+  `[(T)-k:R]` / `[L+k:T]` declaration is. Before 2026-12-13 such a select was inert
+  and the narrow cut read the signal at its narrowed width (a read gap), so this
+  CHANGED the in-situ cut text of those cuts. Constant packed selects on it are
+  not muxed at read sites (`muxedSelectValue`); the companion path covers them. A
+  CHOSEN bit-shrink on a declaration with more than one packed dimension where any
+  is parameterized is an error (`std::runtime_error`, like casez), not an inert
+  select. `test_mux_symbolic.py` (W=4 and W=6 instances, both directions, by yosys).
 - **Ports are appended, not prepended.** A parent may connect a module
   positionally; front-inserted ports would shift every such connection.
   `InputAdder` also returns early on zero selects — falling through splices a

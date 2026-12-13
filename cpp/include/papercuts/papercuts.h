@@ -40,8 +40,8 @@ struct MuxContext {
     int muxCount = 0;
     // Selects a muxer actually emitted a control for. Every index in [0, muxCount)
     // is RESERVED and becomes a port, but a family that is disabled -- or a target
-    // its muxer cannot build, such as a bit-shrink of an ascending or multi-dimensional
-    // parameterized range -- leaves its
+    // its muxer cannot build, such as a bit-shrink of a register incremented with `++`
+    // -- leaves its
     // select driving nothing. The difference is what the mux manifest reports as
     // `inserted: false`, so a consumer never mistakes an inert select for a cut
     // that was actually exercised.

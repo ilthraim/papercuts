@@ -117,15 +117,16 @@ def run():
     rev = _shrinks(Papercutter(SyntaxTree.fromText(SRC), symbolic_ranges={"sym": [(-1, 0)]}))
     assert "[WIDTH-1:0] sym" not in rev, "a reversed range must not be shrinkable"
 
-    # The mirror case is fine: for an ascending `[0:W-1]` the symbolic bound IS the
-    # high end, so it narrows there.
+    # The mirror case is fine: an ascending `[0:W-1]` has its symbolic bound as the
+    # LSB, and a cut drops the MSB (left, literal) end, so it narrows to [1:W-1] and
+    # every kept bit keeps its index.
     asc_src = SRC.replace("logic [WIDTH-1:0]   sym;", "logic [0:WIDTH-1]   sym;")
     asc = Papercutter(SyntaxTree.fromText(asc_src), symbolic_ranges={"sym": [(0, 7)]})
     asc_idx = next(
         i for i, (t, _) in enumerate(asc.cut_info())
-        if t == "bitshrink" and "(WIDTH-1)" in asc.cut_index_text([i])
+        if t == "bitshrink" and "[1:WIDTH-1]" in _norm(asc.cut_index_text([i]))
     )
-    assert "[0:(WIDTH-1)-1] sym" in _norm(asc.cut_index_text([asc_idx]))
+    assert "[1:WIDTH-1] sym" in _norm(asc.cut_index_text([asc_idx]))
 
     # The legacy intermediate-wire strategy cannot narrow in place, so symbolic
     # widths are ignored there rather than producing a bogus `_papercuts` wire.

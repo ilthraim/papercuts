@@ -1428,8 +1428,8 @@ async def main():
 
     if args.mux_rewrites:
         # Bit muxes on a parameterized range (--in-situ) are built symbolically when
-        # it is a signal's only packed dimension and descending (`[W-1:0]`); any other
-        # parameterized dimension's select stays reserved and inert.
+        # it is a signal's only packed dimension; a chosen cut on a multi-dimensional
+        # declaration with a parameterized dimension is an error.
         #
         # The per-family flags follow --only-families, so a select is inserted only
         # where a cut would actually be scheduled. Families left out still RESERVE

@@ -101,8 +101,11 @@ def run():
     assert "z = 2'b0 ^ mx[1];" in mx, mx                      # dead multi-dim read
 
     asc = _flat(_cut_for(pc, info, "asc"))
-    assert "assign asc[0:2] = a;" in asc, asc                 # ascending clamp
-    assert "w = {asc[2:2], 1'b0};" in asc, asc                # ascending pads low end
+    # an ascending range drops its MSB (left) end, [0:3] -> [1:3]:
+    # every kept bit keeps its index
+    assert "logic [1:3] asc;" in asc, asc
+    assert "assign asc[1:3] = a;" in asc, asc                 # ascending clamp, low (left) end dropped
+    assert "w = asc[2:3];" in asc, asc                        # kept bits, read as written
 
     q = _flat(_cut_for(pc, info, "q"))
     assert "q[0:0] <= a[1:0]" in q, q                         # nonblocking clamp
