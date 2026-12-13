@@ -167,8 +167,18 @@ final check, on the kept set:
   `final_check.json`, with that run's arguments: the elaborated design must be
   identical (the gate is carried over), and DIR must not be `./outputs`.
 - Needs `-e`, `--method fv`, the jg backend, `--clock`, `--reset` as a signal
-  or its negation, and yosys with the slang plugin. `--in-situ` is refused for
-  now.
+  or its negation, and yosys with the slang plugin.
+- In situ (`--in-situ`) the golden side is the original split into `orig/`, step 0
+  compares against it directly (there is no gate), and `--subset-closure-from`
+  compares `orig/` instead of `concrete_sources/`. Nothing assumes the elaborator's
+  printing: `set_selects` edits the muxed top by pyslang source offsets (ANSI or
+  non-ANSI, the body `input wire pc_sel...;` removed, the hold registers' always
+  blocks last, after the clock's declaration), and the structural filter's wrapper
+  takes the top's port widths from Yosys at default parameters
+  (`top_ports_yosys`). One child definition holds the cuts of every instance, so
+  the structural filter can find more candidates than elaborated (a cut in a
+  reset branch and one in its else branch, test_subset_closure.py). In situ is not
+  yet validated with Jasper.
 - Tests: `test_subset_closure.py` (no Jasper: fake checker, structural toy);
   `test_subset_closure_jasper.py` runs only with `PAPERCUTS_JASPER_TESTS=1`.
   Validated against the research prototype on 7 designs (rewriting repo,
@@ -363,6 +373,11 @@ mux would make the iteration count depend on a select. test_mux_force_readsite.p
 
 Other things worth knowing:
 
+- **A case's default becomes the chain's final `else`** with its statement reused
+  as is. Written `default:q <= 0;` (no space, in situ) the `else` would run into it
+  (`elseq`), so then the keyword is a raw-text `"else "` token: slang prints a
+  keyword token from its kind, not its text. 7 of 102 freeze designs' in-situ muxed
+  sources did not compile before (2026-12-13; `-m` never compiles its output).
 - **casez/casex are rejected by design**, not unimplemented. Wildcard matching
   can't be reproduced faithfully by a select. `rejectWildcardCases` reports them.
 - **A companion wire carries reads, never writes.** Bit-shrink and const-force

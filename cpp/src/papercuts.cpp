@@ -2253,8 +2253,18 @@ void ExprMuxer::handle(const CaseStatementSyntax& node) {
             insertedSelects.push_back(sel->second);
         }
 
+        // The default's statement is the original node, reused as is (copying it would lose
+        // the muxes nested in it), with whatever leading trivia it had: none after
+        // `default:text_o <= 0;`, and `else` would run into it (`elsetext_o`; in situ
+        // only, the elaborator prints a space). Tokens carry only leading trivia, so the
+        // separator goes in the token's own text. A keyword token prints from its kind,
+        // not its text, so that one is a raw-text token: it is only printed (nothing
+        // inspects an else clause's keyword), and the printed text parses as `else`.
+        bool bare = tail && tail->getFirstToken().trivia().empty();
         ElseClauseSyntax* elseClause =
-            tail ? &factory.elseClause(makeToken(TokenKind::ElseKeyword, "else", spaced()), *tail)
+            tail ? &factory.elseClause(bare ? makeToken(TokenKind::Identifier, "else ", spaced())
+                                            : makeToken(TokenKind::ElseKeyword, "else", spaced()),
+                                       *tail)
                  : nullptr;
 
         // `unique`/`priority` qualifies the whole chain, so it belongs on the

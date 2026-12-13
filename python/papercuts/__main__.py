@@ -1045,8 +1045,6 @@ async def main():
             parser.error("--subset-closure needs -e")
         if args.method != "fv":
             parser.error("--subset-closure needs --method fv")
-        if args.in_situ:
-            parser.error("--subset-closure is not available with --in-situ yet")
         if args.backend != "jg":
             parser.error("--subset-closure runs Jasper itself: it needs --backend jg")
         try:
@@ -1096,7 +1094,8 @@ async def main():
         try:
             with open(os.path.join(src, "final_check.json")) as f:
                 fc = json.load(f)
-            conc_dir = os.path.join(src, "concrete_sources")
+            # the design the cuts were made on: elaborated, or in situ the original split one module per file
+            conc_dir = os.path.join(src, "orig" if args.in_situ else "concrete_sources")
             conc_texts = {}
             for fn in sorted(os.listdir(conc_dir)):
                 if fn.endswith(".sv"):
@@ -1378,12 +1377,17 @@ async def main():
         now = {name: print_tree(tree) for tree, name in conc_trees}
         diff = sorted(set(now) ^ set(resume["concrete"])
                       | {n for n in set(now) & set(resume["concrete"]) if now[n] != resume["concrete"][n]})
+        what = "original design (in situ)" if args.in_situ else "elaborated design"
+        where = "orig" if args.in_situ else "concrete_sources"
         if diff:
-            raise SystemExit(f"--subset-closure-from {resume['dir']}: the elaborated design differs from that "
-                             f"run's concrete_sources ({', '.join(diff[:10])}); rerun with that run's arguments "
-                             "and papercuts version")
-        fv_gate_result = f"CARRIED OVER from {resume['dir']} (identical elaborated design)"
-        status(f"Elaborated design identical to {resume['dir']}: its gate applies.")
+            raise SystemExit(f"--subset-closure-from {resume['dir']}: the {what} differs from that run's {where} "
+                             f"({', '.join(diff[:10])}); rerun with that run's arguments and papercuts version")
+        if args.in_situ:
+            fv_gate_result = "N/A (in-situ)"
+            status(f"Original design identical to {resume['dir']}'s.")
+        else:
+            fv_gate_result = f"CARRIED OVER from {resume['dir']} (identical elaborated design)"
+            status(f"Elaborated design identical to {resume['dir']}: its gate applies.")
     elif backend is not None and elab_blob_path is not None:
         status("FV gate: verifying elaborated design == original...")
         gate_dir = f"{elab_dir}/fv"
@@ -1917,7 +1921,8 @@ async def subset_closure_phase(args, *, kept: dict, modules, conc_trees, only_fa
                      shrink_with_intermediate=args.shrink_with_intermediate,
                      const_priority=args.const_priority, suffix=suffix, mux_dir=f"{sub_dir}/muxed_sources")
     golden_files = {mod.name: f"{ctree_dir}/{mod.name}.sv" for mod in modules}
-    manifest = build_manifest(mode="elaborated", top=top_name, suffix=suffix, modules=modules,
+    manifest = build_manifest(mode="in-situ" if args.in_situ else "elaborated", top=top_name, suffix=suffix,
+                              modules=modules,
                               muxed_names=mb.renames, muxed_files=mb.files, golden_files=golden_files,
                               inserted=mb.inserted, amounts=mb.amounts, forwarded=mb.forwarded,
                               base_dir=output_dir, clock=args.clock, reset=args.reset)
@@ -1975,7 +1980,8 @@ async def subset_closure_phase(args, *, kept: dict, modules, conc_trees, only_fa
         "dropped": [{**desc(d["select"]), **{k: v for k, v in d.items() if k != "select"}} for d in res.dropped],
         "versions": {
             "pin1": {"pinned_value": 1, "certifies": "every subset of kept, with every pinned cut",
-                     "by": "chain from the elaborated design"},
+                     "by": "chain from the original design (in situ)" if args.in_situ
+                     else "chain from the elaborated design"},
             "pin0": {"pinned_value": 0, "certifies": "every subset of kept, with no pinned cut",
                      "by": "pin-1 version == pin-0 version, kept free" if res.pinned
                      else "identical to pin1 (nothing pinned)"}},

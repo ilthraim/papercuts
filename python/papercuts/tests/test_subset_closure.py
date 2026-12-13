@@ -36,13 +36,44 @@ def _set_selects():
         pass
     else:
         raise AssertionError("an unknown select value must be refused")
-    bad = src.replace("input logic pc_sel0,", "input wire pc_sel0,")  # a form the rewrite does not know
-    try:
-        S.set_selects(bad, "top_muxed", {}, "clk")
-    except S.SubsetClosureError:
-        pass
-    else:
-        raise AssertionError("a select port left in the header must be an error")
+    for bad, cfg, why in (
+            (src, {"pc_sel0": "1"}, "a select with no value"),
+            (src, {"pc_sel0": "1", "pc_sel_child_3": "1", "pc_sel9": "0"}, "a value for no select"),
+            (src.replace("output logic y,\n    input logic pc_sel0,", "input logic pc_sel0,\n    output logic y,"),
+             {"pc_sel0": "1", "pc_sel_child_3": "1"}, "a select that is not among the last ports")):
+        try:
+            S.set_selects(bad, "top_muxed", cfg, "clk")
+        except S.SubsetClosureError:
+            pass
+        else:
+            raise AssertionError(f"{why} must be an error")
+
+    # non-ANSI (in situ): names at the back of the port list, an `input wire` declaration first in the body; a
+    # comment, a parameter and a second module around it
+    nsrc = ("`default_nettype none\nmodule other; endmodule\nmodule top_muxed #(parameter W = 4) (clk, a, y,\n"
+            "    pc_sel0, pc_sel_child_3 // selects\n);\n    input wire pc_sel0, pc_sel_child_3;\n"
+            "    input wire clk;\n    input wire [W-1:0] a;\n    output wire [W-1:0] y;\n"
+            "    assign y = pc_sel0 ? a : {W{pc_sel_child_3}};\nendmodule\n")
+    out = S.set_selects(nsrc, "top_muxed", {"pc_sel0": "free", "pc_sel_child_3": "0"}, "clk")
+    head = out[out.index("module top_muxed"):]
+    head = head[:head.index(";")]
+    assert "pc_sel" not in head and "(clk, a, y" in head, head
+    assert "input wire pc_sel" not in out, out
+    # the register after the clock's declaration, the constant before the first read
+    assert out.index("input wire clk;") < out.index("always @(posedge clk) pc_sel0 <= pc_sel0;"), out
+    assert out.index("wire pc_sel_child_3 = 1'b0;") < out.index("assign y"), out
+    if shutil.which("yosys"):
+        tmp = tempfile.mkdtemp()
+        try:
+            f = os.path.join(tmp, "t.sv")
+            with open(f, "w") as fh:
+                fh.write(out)
+            r = subprocess.run(["yosys", "-m", "slang", "-q", "-p",
+                                f"read_slang {f} --top top_muxed; proc; select -assert-count 1 t:$dff"],
+                               capture_output=True, text=True)
+            assert r.returncode == 0, r.stderr[-2000:] + out
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 def _parse_session():
@@ -113,6 +144,79 @@ def _structural():
                          clocks=["clk"], reset="rst")
         st = S.structural_candidates(sess, [rst_if, acc_mux, y_tern], os.path.join(tmp, "st"), "rst", "1'b1")
         assert st["candidates"] == [rst_if], st
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    _structural_in_situ()
+
+
+# The same design in situ: non-ANSI headers, a parameterized width, one child definition for both instances. The
+# wrapper's port declarations come from yosys (the header text cannot be copied), and the selects are set in a
+# non-ANSI muxed top.
+NONANSI = """
+module child #(parameter W = 4) (clk, rst, a, b, c, y);
+    input clk;
+    input rst;
+    input [W-1:0] a, b;
+    input c;
+    output reg [W-1:0] y;
+    reg [W-1:0] acc;
+    always @(posedge clk) begin
+        if (rst) acc <= 0;
+        else acc <= c ? a : acc + b;
+    end
+    always @(*) y = acc;
+endmodule
+
+module top #(parameter W = 4) (clk, rst, a, b, c, d, y0, y1, z);
+    input clk, rst;
+    input [W-1:0] a, b;  // operands
+    input c, d;
+    output [W-1:0] y0, y1, z;
+    child #(.W(W)) u0 (.clk(clk), .rst(rst), .a(a), .b(b), .c(c), .y(y0));
+    child #(.W(W)) u1 (clk, rst, b, a, d, y1);
+    assign z = d ? (y0 & y1) : (y0 | y1);
+endmodule
+"""
+
+
+def _structural_in_situ():
+    tmp = tempfile.mkdtemp()
+    try:
+        with open(os.path.join(tmp, "top.sv"), "w") as f:
+            f.write(NONANSI)
+        r = subprocess.run([sys.executable, "-m", "papercuts", "top.sv", "--reset", "rst", "--clock", "clk", "-m",
+                            "--in-situ"], cwd=tmp, capture_output=True, text=True)
+        assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
+        out = os.path.join(tmp, "outputs")
+        man = json.load(open(os.path.join(out, "mux_manifest.json")))
+        assert man["mode"] == "in-situ", man["mode"]
+        src = {m: open(os.path.join(out, man["modules"][m]["golden_file"])).read().splitlines()
+               for m in man["modules"]}
+        by_cut = {c: p for p, c in ((p, (m, i)) for p, (m, i, _) in S.top_ports(man).items())}
+
+        def port(m, typ, text):
+            line = next(i + 1 for i, l in enumerate(src[m]) if text in l)
+            i = next(c["index"] for c in man["modules"][m]["cuts"] if (c["type"], c["line"]) == (typ, line))
+            return by_cut[(m, i)]
+
+        rst_if = port("child", "if(keep-false)", "if (rst)")
+        acc_mux = port("child", "ternary(keep-false)", "acc <= c ?")
+        z_tern = port("top", "ternary(keep-true)", "assign z = ")
+        sess = S.Session(manifest=man, base_dir=out,
+                         golden_files=sorted(glob.glob(os.path.join(out, "orig", "*.sv"))),
+                         clocks=["clk"], reset="rst")
+        st = S.structural_candidates(sess, [rst_if, acc_mux, z_tern], os.path.join(tmp, "st"), "rst", "1'b1")
+        # one child definition: with its reset branch cut, the ternary in the else branch feeds acc during reset too
+        # (elaborated, the two cuts were in different instances); the top's combinational ternary reaches nothing
+        assert sorted(st["candidates"]) == sorted([rst_if, acc_mux]), st
+
+        # every select free: the muxed top elaborates beside the original, one hold register per select (+ the two accs)
+        files = sess.write_design({p: "free" for p in sess.ports}, os.path.join(tmp, "imp"))
+        r = subprocess.run(["yosys", "-m", "slang", "-q", "-p",
+                            f"read_slang {' '.join(sess.golden_files + files)} --top {sess.muxed_top}; proc; "
+                            f"flatten; select -assert-count {len(sess.ports) + 2} t:$dff t:$sdff %u"],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr[-2000:]
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

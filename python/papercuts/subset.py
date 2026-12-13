@@ -40,7 +40,8 @@ Errors, never a silent fallback: step 0 not proven, a check with verdict "error"
 pairing it should not have (a shared select left unmapped, or an imp reset_x no base run explains), the pin-0 scan
 finding a select to pin, and the pin-0 check not proven.
 
-The checks compare against the elaborated design (concrete_sources), which the gate proved equal to the original.
+The checks compare against the elaborated design (concrete_sources), which the gate proved equal to the original; in
+situ against the original itself (orig/).
 Muxed design: outputs/subset/muxed_sources (a check artifact only: the muxed RTL is not a deliverable). Result:
 outputs/subset_closure.json.
 """
@@ -102,27 +103,104 @@ def top_ports(manifest: dict) -> dict[str, tuple[str, int, bool]]:
     return ports
 
 
-_SELECT_PORTS = re.compile(r",\s*input\s+logic\s+pc_sel\w*(\s*,\s*pc_sel\w*)*")
+def _port_name(p) -> str:
+    """The name of one element of a module's port list (ANSI or non-ANSI)."""
+    d = getattr(p, "declarator", None)
+    if d is not None:
+        return d.name.valueText
+    n = getattr(p, "name", None)
+    if n is not None and hasattr(n, "valueText"):
+        return n.valueText
+    return str(p).strip()
+
+
+def _modules_named(tree, name: str) -> list:
+    from pyslang.syntax import SyntaxKind
+    root = tree.root
+    # a tree of one module has that module as its root, not a compilation unit
+    members = [root] if root.kind == SyntaxKind.ModuleDeclaration else list(root.members)
+    return [m for m in members if m.kind == SyntaxKind.ModuleDeclaration and m.header.name.valueText == name]
 
 
 def set_selects(src: str, top: str, cfg: dict[str, str], clock: str) -> str:
-    """The muxed top's source with its select ports made internal: cfg {port: "0" | "1" | "free"}. A free select is a
-    no-reset register that holds its value. The ports are the last ones (the muxer appends them), so the instance
-    hierarchy, and with it Jasper's name pairing, is unchanged."""
-    start = src.index(f"module {top}")
-    end = src.index(");", start)
-    head = _SELECT_PORTS.sub("", src[start:end])
-    if "pc_sel" in head:
-        raise SubsetClosureError(f"select ports left in the header of {top}")
-    decl = ["", "    // subset closure: the selects"]
+    """The muxed top's source with its select ports made internal: cfg {port: "0" | "1" | "free"}, one value for
+    every select. A free select is a no-reset register that holds its value. The selects are the last ports (the
+    muxer appends them, ANSI or non-ANSI; a non-ANSI module also declares them first in its body), so the instance
+    hierarchy, and with it Jasper's name pairing, is unchanged. Edited by the parse tree's source offsets, so the
+    header's form and layout do not matter."""
+    from pyslang.parsing import Token
+    from pyslang.syntax import SyntaxKind, SyntaxTree
+    for p, val in cfg.items():
+        if val not in ("free", "0", "1"):
+            raise ValueError(f"select {p}: {val!r}")
+    tree = SyntaxTree.fromText(src)
+    mods = _modules_named(tree, top)
+    if len(mods) != 1:
+        raise SubsetClosureError(f"set_selects: {len(mods)} declarations of {top}")
+    mod = mods[0]
+    h = mod.header
+    if h.ports is None or h.ports.kind not in (SyntaxKind.AnsiPortList, SyntaxKind.NonAnsiPortList):
+        raise SubsetClosureError(f"set_selects: {top} has no port list")
+    elems = [e for e in h.ports.ports if not isinstance(e, Token)]
+    names = [_port_name(e) for e in elems]
+    is_sel = [n.startswith("pc_sel") for n in names]
+    first = is_sel.index(True) if any(is_sel) else len(elems)
+    if not all(is_sel[first:]):
+        raise SubsetClosureError(f"set_selects: select ports of {top} are not the last ports: {names}")
+    sels = names[first:]
+    if set(sels) != set(cfg):
+        raise SubsetClosureError(f"set_selects: {top}: selects {sorted(set(sels) - set(cfg))} have no value, "
+                                 f"{sorted(set(cfg) - set(sels))} are not ports")
+
+    def span(node) -> tuple[int, int]:
+        r = node.sourceRange
+        return r.start.offset, r.end.offset
+
+    edits = []  # (start, end, replacement)
+    if sels:
+        cut_from = span(elems[first - 1])[1] if first else h.ports.openParen.location.offset + 1
+        cut_to = span(elems[-1])[1]
+        edits.append((cut_from, cut_to, ""))
+    # non-ANSI: the body declarations of the selects
+    for mem in mod.members:
+        if mem.kind != SyntaxKind.PortDeclaration:
+            continue
+        decl = [d.name.valueText for d in mem.declarators if not isinstance(d, Token)]
+        if not any(n.startswith("pc_sel") for n in decl):
+            continue
+        if not all(n in cfg for n in decl):
+            raise SubsetClosureError(f"set_selects: {top}: a port declaration mixes selects and other ports: "
+                                     f"{decl}")
+        edits.append((*span(mem), ""))
+    # slang's offsets count bytes (a non-ASCII comment above the header shifts characters against them)
+    raw = src.encode()
+    semi = h.semi.location.offset
+    if raw[semi:semi + 1] != b";":
+        raise SubsetClosureError(f"set_selects: {top}: the header's source offsets do not match the text")
+    # declared first (a mux may read a select anywhere in the body); the registers' always blocks last, after every
+    # port declaration of a non-ANSI module (the clock's included)
+    decl, hold = ["", "    // subset closure: the selects"], []
     for p, val in cfg.items():
         if val == "free":
-            decl += [f"    logic {p};", f"    always @(posedge {clock}) {p} <= {p};"]
-        elif val in ("0", "1"):
-            decl.append(f"    wire {p} = 1'b{val};")
+            decl.append(f"    logic {p};")
+            hold.append(f"    always @(posedge {clock}) {p} <= {p};")
         else:
-            raise ValueError(f"select {p}: {val!r}")
-    return src[:start] + head + ");" + "\n".join(decl) + src[end + 2:]
+            decl.append(f"    wire {p} = 1'b{val};")
+    edits.append((semi + 1, semi + 1, "\n".join(decl)))
+    if hold:
+        end = mod.endmodule.location.offset
+        if raw[end:end + 9] != b"endmodule":
+            raise SubsetClosureError(f"set_selects: {top}: the endmodule's source offset does not match the text")
+        edits.append((end, end, "    // subset closure: the free selects hold their value\n" + "\n".join(hold) + "\n"))
+    for a, b, text in sorted(edits, reverse=True):
+        raw = raw[:a] + text.encode() + raw[b:]
+    src = raw.decode()
+    out_tree = SyntaxTree.fromText(src)
+    out = _modules_named(out_tree, top)[0]
+    left = [_port_name(e) for e in out.header.ports.ports if not isinstance(e, Token)]
+    if left != names[:first] or any(d.isError() for d in out_tree.diagnostics):
+        raise SubsetClosureError(f"set_selects: {top}: rewriting the select ports went wrong")
+    return src
 
 
 def is_select(name: str, ports) -> bool:
@@ -297,22 +375,25 @@ async def run_session(sess: Session, wd: str, variants: list[Variant], prove: bo
 
 
 # MARK: the structural filter
-_PORT = re.compile(r"^\s*(input|output|inout)\s+(?:logic|reg|wire)?\s*(\[[^\]]*\])?\s*(\w+)\s*,?\s*$")
-
-
-def top_port_decls(src: str, top: str) -> list[tuple[str, str, str]]:
-    """[(direction, range, name)] of `top`'s ANSI header, one port per line (as the elaborator prints it)."""
-    head = src[src.index(f"module {top}"):]
-    head = head[head.index("(") + 1:head.index(");")]
-    out = []
-    for line in head.splitlines():
-        if not line.strip():
-            continue
-        m = _PORT.match(line)
-        if not m:
-            raise SubsetClosureError(f"structural filter: unparsed port line in {top}: {line!r}")
-        out.append((m.group(1), m.group(2) or "", m.group(3)))
-    return out
+def top_ports_yosys(sess: "Session", wd: str) -> list[tuple[str, int, str]]:
+    """[(direction, width, name)] of the golden top's ports, as Yosys (slang front end) elaborates it at its default
+    parameters: the wrapper's declarations, whatever the header's form (non-ANSI, parameterized widths). Yosys's JSON
+    has no port signedness, so the wrapper connects every port by name (`.*` refuses a signed/unsigned mismatch)."""
+    js = os.path.join(wd, "ports.json")
+    ys = os.path.join(wd, "ports.ys")
+    with open(ys, "w") as f:
+        f.write(f"read_slang --ignore-unknown-modules {' '.join(sess.golden_files)} --top {sess.top}\n"
+                f"write_json {js}\n")
+    p = subprocess.run(["yosys", "-m", "slang", "-q", "-l", os.path.join(wd, "ports.log"), "-s", ys],
+                       capture_output=True, text=True)
+    if p.returncode:
+        raise SubsetClosureError(f"structural filter: yosys failed reading the ports of {sess.top}: "
+                                 f"{p.stderr[-2000:]}")
+    with open(js) as f:
+        mods = json.load(f)["modules"]
+    if sess.top not in mods:
+        raise SubsetClosureError(f"structural filter: yosys has no module {sess.top}")
+    return [(v["direction"], len(v["bits"]), n) for n, v in mods[sess.top]["ports"].items()]
 
 
 def structural_candidates(sess: Session, selects: list[str], wd: str, reset_name: str,
@@ -326,15 +407,14 @@ def structural_candidates(sess: Session, selects: list[str], wd: str, reset_name
     candidate cannot change any register during reset."""
     os.makedirs(wd, exist_ok=True)
     m = sess.manifest
-    golden_top = os.path.join(sess.base_dir, m["modules"][sess.top]["golden_file"])
-    with open(golden_top) as f:
-        ports = top_port_decls(f.read(), sess.top)
-    if reset_name not in [p for _, _, p in ports]:
+    ports = top_ports_yosys(sess, wd)
+    if reset_name not in [n for *_, n in ports]:
         raise SubsetClosureError(f"structural filter: reset {reset_name} is not a port of {sess.top}")
-    decl = [f"    {d} logic {r} {p}" for d, r, p in ports if p != reset_name]
+    decl = [f"    {d} logic [{w - 1}:0] {n}" for d, w, n in ports if n != reset_name]
     decl += [f"    input logic {p}" for p in selects]
     off = sorted(set(sess.ports) - set(selects))
-    conns = [f".{reset_name}({reset_active})"] + [f".{p}(1'b0)" for p in off] + [".*"]
+    conns = ([f".{reset_name}({reset_active})"] + [f".{n}({n})" for *_, n in ports if n != reset_name]
+             + [f".{p}({p})" for p in selects] + [f".{p}(1'b0)" for p in off])
     wrap = os.path.join(wd, "pcw_rst.sv")
     with open(wrap, "w") as f:
         f.write("module pcw_rst (\n" + ",\n".join(decl) + "\n);\n"

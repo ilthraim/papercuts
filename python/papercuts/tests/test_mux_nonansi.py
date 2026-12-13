@@ -253,6 +253,35 @@ def _pipeline():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _bare_default():
+    """`default:q <= 0;` (no space after the colon, as written in situ): the case-to-if chain's final `else` must not
+    run into the statement (`elseq`, sha1 and wb_conbus in situ). The muxed text parses, and with every select 0 it
+    is the original."""
+    from papercuts.pypercuts import insert_muxes_report
+    from papercuts.utils import print_tree
+    from pyslang.syntax import SyntaxTree
+    src = ("module m (s, a, q);\n    input [1:0] s; input [3:0] a; output reg [3:0] q;\n"
+           "    always @(*) case (s) 2'd0:q = a; 2'd1:q = ~a; default:q = 4'd0; endcase\nendmodule\n")
+    t, ins = insert_muxes_report(SyntaxTree.fromText(src), True, True, True, caseMux=True, binopMux=True,
+                                 constForceMux=True)
+    muxed = print_tree(t)
+    assert re.search(r"\belse q = 4'd0;", muxed), muxed
+    tmp = tempfile.mkdtemp()
+    try:
+        n = len(re.findall(r"\bpc_sel\d+\b", muxed[:muxed.index(";")]))
+        wrap = ("module m_tied (input [1:0] s, input [3:0] a, output [3:0] q);\n    m_mux i (.s(s), .a(a), .q(q)"
+                + "".join(f", .pc_sel{i}(1'b0)" for i in range(n)) + ");\nendmodule\n")
+        files = []
+        for tag, text in (("orig", src.replace("module m ", "module m_orig ")),
+                          ("mux", muxed.replace("module m ", "module m_mux ")), ("wrap", wrap)):
+            files.append(os.path.join(tmp, f"{tag}.sv"))
+            with open(files[-1], "w") as f:
+                f.write(text)
+        assert _yosys(files, "m_orig", "m_tied"), muxed
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def run():
     if not shutil.which("yosys"):
         raise AssertionError("test_mux_nonansi needs yosys with the slang plugin")
@@ -260,8 +289,9 @@ def run():
     _escaped_last_port()
     _no_port_list()
     hier = _pipeline()
+    _bare_default()
     print(f"  test_mux_nonansi: OK ({proved} subsets of a non-ANSI module == their cut by yosys; escaped last "
-          f"port; no port list rejected; -m --in-situ hierarchy: {hier} settings == original/cut)")
+          f"port; no port list rejected; bare default statement; -m --in-situ hierarchy: {hier} settings == original/cut)")
 
 
 if __name__ == "__main__":
