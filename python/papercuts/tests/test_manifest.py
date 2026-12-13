@@ -4,7 +4,8 @@ Three facts a consumer of the muxed design cannot safely re-derive, and which
 this checks come out of the tool instead:
 
   * `pc_sel<N>` really is cut N. The bit-shrink band is the trap: a parameterized
-    packed range is enumerated as a cut but cannot be muxed, and when the two
+    packed range is enumerated as a cut but not always muxable (an ascending one,
+    `[0:W-1]`, is not; `[W-1:0]` alone is, test_mux_symbolic.py), and when the two
     sides disagreed on that band's width every later family's selects slid off
     their cut index. Insertion now sizes the band from the same symbolic ranges
     the cutter gets, so the index holds and the unmuxable select is simply inert.
@@ -23,11 +24,11 @@ from papercuts.pypercuts import insert_muxes_report
 from papercuts.utils import print_tree
 from pyslang.syntax import SyntaxTree
 
-# `par` has a parameterized range (enumerated, not muxable); `lit` is literal.
+# `par` has an ascending parameterized range (enumerated, not muxable); `lit` is literal.
 # The shift binop has keep-left only, so it must not be paired with anything.
 SRC = """
 module m #(parameter W = 8) (input logic [W-1:0] d, input logic c, output logic [W-1:0] q);
-    logic [W-1:0] par;
+    logic [0:W-1] par;
     logic [7:0] lit;
     assign par = d;
     assign lit = d[7:0];
@@ -35,7 +36,7 @@ module m #(parameter W = 8) (input logic [W-1:0] d, input logic c, output logic 
 endmodule
 """
 
-SYMBOLIC = {"par": [(7, 0)]}  # what [W-1:0] evaluates to, as the pipeline supplies it
+SYMBOLIC = {"par": [(0, 7)]}  # what [0:W-1] evaluates to, as the pipeline supplies it
 
 
 class _Mod:
@@ -71,9 +72,9 @@ def run():
     bits = [i for i, t in enumerate(types) if t == "bitshrink"]
     assert len(bits) == 2, types
     by_line = {cuts[i]["line"]: cuts[i] for i in bits}
-    par_cut = by_line[3]  # `logic [W-1:0] par;`
+    par_cut = by_line[3]  # `logic [0:W-1] par;`
     lit_cut = by_line[4]  # `logic [7:0] lit;`
-    assert par_cut["inserted"] is False, "a parameterized range cannot be muxed"
+    assert par_cut["inserted"] is False, "an ascending parameterized range cannot be muxed"
     assert lit_cut["inserted"] is True, "a literal range must be muxed"
 
     # Every other cut got a control, and each select's number IS its cut index.

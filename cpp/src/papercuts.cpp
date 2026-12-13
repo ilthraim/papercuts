@@ -49,10 +49,11 @@ RangeBounds classifyRange(const RangeSelectSyntax& sel) {
     return {false, 0, left ? sel.right : sel.left};
 }
 // Whether the bit muxer can actually build a companion for this target. The
-// companion's RHS names the retained bits, which needs literal bounds; a
-// parameterized dimension (`[W-1:0]`) is enumerated as a cut but cannot be muxed.
-// Its select is still RESERVED (see insertMuxes), so the cuts after it keep their
-// indices -- the select is simply a port that drives nothing.
+// companion's RHS names the retained bits: literal bounds, or a parameterized
+// range that is the only packed dimension and descending (`[W-1:0]`, named from
+// its symbolic top; describeDims). Any other parameterized dimension is enumerated
+// as a cut but cannot be muxed: its select is still RESERVED (see insertMuxes), so
+// the cuts after it keep their indices -- the select is a port that drives nothing.
 // Names written by a blocking procedural assignment (`x = ...` or `x += ...` in an
 // always/initial/final block). A companion wire `x_papercuts` follows the
 // register, so a read placed after such a write in the same block would see the
@@ -165,7 +166,10 @@ bool canBuildCompanion(const BitShrinkTarget& target) {
     auto* dimSelect = dimSpec->selector->as_if<RangeSelectSyntax>();
     if (!dimSelect)
         return false;
-    return classifyRange(*dimSelect).literal;
+    // A parameterized range is built symbolically (describeDims) when it is the
+    // only packed dimension and runs descending, its symbolic bound the MSB.
+    auto bounds = classifyRange(*dimSelect);
+    return bounds.literal || (dims->size() == 1 && bounds.symbolic == dimSelect->left);
 }
 } // namespace
 
@@ -728,6 +732,16 @@ std::string buildPackedRanges(const SyntaxList<VariableDimensionSyntax>& dims,
 struct IntermediateDim {
     int left, right, width, inner, drop;
     int index(int pos) const { return left >= right ? right + pos : right - pos; }
+    // A parameterized dimension (`[W-1:0]`, the only packed one, descending): the
+    // text of its MSB bound, "" for a literal range. Its width differs per instance
+    // (`width` is the narrowest one's, which only clamps the drop), so a position is
+    // named from the top for the top part and from `right` for position 0: the
+    // retained part is [(top)-drop:right] and the dropped [(top):(top)-(drop-1)] in
+    // every instance, as the cut's [(top)-drop:right] declaration is.
+    std::string top;
+    std::string topIndex(int fromTop) const {
+        return fromTop == 0 ? "(" + top + ")" : "(" + top + ")-" + std::to_string(fromTop);
+    }
     // Name of the select that gates this dimension's cut. Empty for the cutter,
     // which applies the cut unconditionally; the muxer fills it in so the dropped
     // bits become a choice between the shrunk value and the original.
@@ -750,15 +764,24 @@ std::optional<std::vector<IntermediateDim>> describeDims(
         auto* sel = spec->selector->as_if<RangeSelectSyntax>();
         if (!sel)
             return std::nullopt;
-        if (!classifyRange(*sel).literal)
-            return std::nullopt;
-
-        int l = tokenToInt(sel->left->as<LiteralExpressionSyntax>().literal);
-        int r = tokenToInt(sel->right->as<LiteralExpressionSyntax>().literal);
         IntermediateDim d{};
-        d.left = l;
-        d.right = r;
-        d.width = std::abs(l - r) + 1;
+        auto bounds = classifyRange(*sel);
+        if (bounds.literal) {
+            d.left = tokenToInt(sel->left->as<LiteralExpressionSyntax>().literal);
+            d.right = tokenToInt(sel->right->as<LiteralExpressionSyntax>().literal);
+            d.width = std::abs(d.left - d.right) + 1;
+        } else {
+            // Symbolic: only as the sole packed dimension, descending, and cut (the
+            // target carries the evaluated width the drop is clamped to).
+            auto t = std::find_if(targets.begin(), targets.end(),
+                                  [&](const BitShrinkTarget& x) { return x.dimIndex == (int)di; });
+            if (dims.size() != 1 || bounds.symbolic != sel->left || t == targets.end())
+                return std::nullopt;
+            d.top = trimWs(std::string(sel->left->toString()));
+            d.right = tokenToInt(sel->right->as<LiteralExpressionSyntax>().literal);
+            d.width = t->width;
+            d.left = d.right + d.width - 1;
+        }
         d.inner = 1;
         d.drop = 0;
         for (size_t ti = 0; ti < targets.size(); ++ti) {
@@ -805,6 +828,8 @@ std::string signFillBit(const std::string& name, const std::vector<IntermediateD
     }
     // At the outermost dimension the drop has already chosen the new top position;
     // deeper untouched dimensions keep theirs.
+    if (!d.top.empty())
+        return signFillBit(name, dims, level + 1, prefix + "[" + d.topIndex(level == 0 ? d.drop : 0) + "]");
     return signFillBit(name, dims, level + 1,
                        prefix + "[" + std::to_string(d.index(top - (level == 0 ? d.drop : 0))) + "]");
 }
@@ -822,6 +847,15 @@ std::string renderPositions(const std::string& name, const std::vector<Intermedi
                             size_t level, const std::string& prefix, int hi, int lo,
                             bool cutBelow) {
     const auto& d = dims[level];
+    if (!d.top.empty()) {
+        // hi is a top position (the kept part's or the whole top); lo is 0 or one
+        // just above the kept part. Always a range: the narrowest instance's single
+        // bit is several in a wider one.
+        if (cutBelow)
+            throw std::logic_error("renderPositions: a symbolic dimension with a cut below it");
+        std::string l = lo == 0 ? std::to_string(d.right) : d.topIndex(d.width - 1 - lo);
+        return name + prefix + "[" + d.topIndex(d.width - 1 - hi) + ":" + l + "]";
+    }
     if (!cutBelow) {
         if (hi == lo)
             return name + prefix + "[" + std::to_string(d.index(hi)) + "]";
@@ -1045,6 +1079,9 @@ std::optional<std::string> muxedSelectValue(const std::string& base, const std::
     size_t L = idx.size() - 1;
     if (idx.empty() || L >= dims.size())
         return std::nullopt;
+    for (const auto& d : dims)
+        if (!d.top.empty())
+            return std::nullopt;  // a symbolic dimension: which bits a constant index hits differs per instance
     auto pos = [&](const IntermediateDim& d, int v) { return d.left >= d.right ? v - d.right : d.right - v; };
     std::string prefix;
     std::vector<std::string> guards;  // selects of outer dims whose selected position was dropped
@@ -2772,6 +2809,7 @@ void Papercutter::selectCuts(const std::vector<size_t>& indicesToCut,
             // A parameterized dimension (`[W-1:0]`): use the bounds it evaluates to.
             // For a definition with differently-sized instances that is the
             // narrowest one; the check still verifies every rewritten select.
+            sig.symbolic.push_back(!range);
             if (!range && evaluated != evaluatedRanges.end() && di < evaluated->second.size())
                 range = evaluated->second[di];
             sig.origDims.push_back(range);
@@ -2787,7 +2825,8 @@ void Papercutter::selectCuts(const std::vector<size_t>& indicesToCut,
         // (buildIntermediateRhs), applied to whatever is read: every retained
         // position is selected by its original index, which the narrowed
         // declaration still has, as long as each narrowed dimension is a
-        // descending literal range ([7:0] drops 7). An ascending one drops its
+        // descending range ([7:0] drops 7; a lone [W-1:0] drops W-1, named from the
+        // top, so it holds in every instance). An ascending one drops its
         // highest index, the least significant position, so the indices no longer
         // line up: no template, and its reads are recorded as gaps.
         if (auto described = describeDims(*dims, targets)) {
@@ -3496,16 +3535,26 @@ void Papercutter::handle(const IdentifierSelectNameSyntax& node) {
                         continue;
                     auto* sel = sels[sig.numUnpacked + d]->selector;
                     bool constant = false;
-                    if (auto* bit = sel ? sel->as_if<BitSelectSyntax>() : nullptr)
-                        constant = literalIndexOf(bit->expr).has_value();
-                    else if (sel && sel->kind == SyntaxKind::SimpleRangeSelect) {
+                    int hi = 0;
+                    if (auto* bit = sel ? sel->as_if<BitSelectSyntax>() : nullptr) {
+                        auto i = literalIndexOf(bit->expr);
+                        constant = i.has_value();
+                        hi = i.value_or(0);
+                    } else if (sel && sel->kind == SyntaxKind::SimpleRangeSelect) {
                         auto& r = sel->as<RangeSelectSyntax>();
-                        constant = literalIndexOf(r.left) && literalIndexOf(r.right);
+                        auto a = literalIndexOf(r.left), b = literalIndexOf(r.right);
+                        constant = a && b;
+                        hi = constant ? std::max(*a, *b) : 0;
                     }
                     if (!constant)
                         narrowGapsList.push_back("variable select: " + name);
                     else if (sig.isSigned && d == 0)
                         narrowGapsList.push_back("signed select: " + name);
+                    else if (d < sig.symbolic.size() && sig.symbolic[d] && sig.newDims[d] &&
+                             hi > std::max(sig.newDims[d]->first, sig.newDims[d]->second))
+                        // Into the bits the NARROWEST instance drops: zero-filled by its
+                        // width, where a wider instance keeps them.
+                        narrowGapsList.push_back("symbolic select: " + name);
                 }
             } else if (node.parent && node.parent->kind == SyntaxKind::ConcatenationExpression) {
                 narrowGapsList.push_back("concatenation write: " + name);

@@ -1427,8 +1427,9 @@ async def main():
         status("FV gate skipped (no -e/backend); elaborated source is unverified.")
 
     if args.mux_rewrites:
-        # Bit muxes are sized from the same literal packed ranges bit-shrink uses,
-        # so under --in-situ they are only inserted for non-parameterized signals.
+        # Bit muxes on a parameterized range (--in-situ) are built symbolically when
+        # it is a signal's only packed dimension and descending (`[W-1:0]`); any other
+        # parameterized dimension's select stays reserved and inert.
         #
         # The per-family flags follow --only-families, so a select is inserted only
         # where a cut would actually be scheduled. Families left out still RESERVE

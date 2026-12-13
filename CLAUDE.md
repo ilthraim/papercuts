@@ -389,8 +389,22 @@ Other things worth knowing:
   expressed is reported by `Papercutter.narrow_gaps()`, not approximated: variable
   select into a narrowed dim, narrowed operand of an LHS concat, constant select
   into dropped bits of a signed signal, whole-vector write past a narrowed inner
-  dim, ascending/non-literal narrowed dims. Freeze designs: 74 of 8,586 bitshrink
+  dim, ascending narrowed dims, parameterized dims other than a lone descending
+  one, and a constant select into the bits a parameterized dim drops in its
+  NARROWEST instance ("symbolic select": the cutter zero-fills by that width, a
+  wider instance keeps them). Freeze designs (elaborated): 74 of 8,586 bitshrink
   cuts have a gap. `test_narrow_reads.py` proves narrow == intermediate by yosys.
+- **Parameterized ranges (in situ).** A lone descending `[T:R]` with a symbolic
+  T (all 1,446 parameterized signals of the freeze designs) is built symbolically
+  by `describeDims`, for the narrow cut's read template and the mux alike:
+  `{(s ? fill : x[(T):(T)-(k-1)]), x[(T)-k:R]}`, positions named from the top so
+  the value is right in every instance whatever W it has; the drop k is clamped
+  by the narrowest instance (`symbolic_ranges`), as the cut's `[(T)-k:R]`
+  declaration is. Before, such a select was inert and the narrow cut read the
+  signal at its narrowed width (a read gap), so this CHANGES the in-situ cut text
+  of those cuts. Constant packed selects on it are not muxed at read sites
+  (`muxedSelectValue`); the companion path covers them. `test_mux_symbolic.py`
+  (W=4 and W=6 instances, by yosys).
 - **Ports are appended, not prepended.** A parent may connect a module
   positionally; front-inserted ports would shift every such connection.
   `InputAdder` also returns early on zero selects — falling through splices a
