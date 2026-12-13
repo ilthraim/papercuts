@@ -336,11 +336,61 @@ std::vector<std::string> getInstantiatedModules(const std::shared_ptr<SyntaxTree
     return IC.found;
 }
 
+namespace {
+// The select ports of a non-ANSI module (`module m(a, b); input a; ...`), as a
+// stub module to take the nodes from: its port list holds the names to append,
+// its one member the declaration. `input wire`, not a bare `input`: under
+// `default_nettype none a bare one declares nothing and the port is an error.
+std::string nonAnsiStub(const std::vector<std::string>& names) {
+    std::string list;
+    for (size_t i = 0; i < names.size(); ++i)
+        list += (i ? ", " : "") + names[i];
+    return "module pc_stub(" + list + ");\n    input wire " + list + ";\nendmodule\n";
+}
+
+// A comma to put after `last`: an escaped identifier (`\\y[0] `) ends at
+// whitespace, which belongs to the NEXT token's trivia, so a bare comma after it
+// would become part of the name.
+Token commaAfter(Token last, Token comma, slang::BumpAllocator& alloc, const Trivia& space) {
+    if (last.rawText().starts_with('\\'))
+        return comma.withTrivia(alloc, std::span<const Trivia>{&space, 1});
+    return comma;
+}
+} // namespace
+
+void MuxWirer::handle(const ModuleDeclarationSyntax& node) {
+    if (!extraPorts->empty() && node.header->ports == nullptr)
+        throw std::logic_error("module " + std::string(node.header->name.valueText()) +
+                               " has no port list to add select ports to");
+    if (extraPorts->empty() || node.header->ports->kind != SyntaxKind::NonAnsiPortList) {
+        visitDefault(node);
+        return;
+    }
+    // Non-ANSI: the names go at the back of the list (positional instantiations
+    // keep binding their ports), the declaration first in the body (a select must
+    // be declared before the muxes read it). Instances inside are wired as usual.
+    auto& stub = parse(nonAnsiStub(*extraPorts)).as<ModuleDeclarationSyntax>();
+    auto& from = stub.header->ports->as<NonAnsiPortListSyntax>().ports;
+    auto& into = node.header->ports->as<NonAnsiPortListSyntax>().ports;
+    for (size_t i = 0; i < from.size(); ++i) {
+        if (into.size() > 0 || i > 0)
+            insertAtBack(into, *from[i],
+                         commaAfter(i ? from[i - 1]->getLastToken() : into[into.size() - 1]->getLastToken(),
+                                    makeComma(), alloc, SingleSpace));
+        else
+            insertAtBack(into, *from[i]);
+    }
+    insertAtFront(node.members, *stub.members[0]);
+    visitDefault(node);
+}
+
 void MuxWirer::handle(const PortListSyntax& node) {
     if (extraPorts->empty())
         return;
-    if (node.kind == SyntaxKind::NonAnsiPortList || node.kind == SyntaxKind::WildcardPortList)
-        throw std::logic_error("Papercuts only supports ANSI port lists");
+    if (node.kind == SyntaxKind::WildcardPortList)
+        throw std::logic_error("Papercuts does not support wildcard port lists");
+    if (node.kind == SyntaxKind::NonAnsiPortList)
+        return; // handled with its module
 
     auto& ansiNode = node.as<AnsiPortListSyntax>();
     std::string portStr = "input logic ";
@@ -574,9 +624,39 @@ std::shared_ptr<SyntaxTree> insertMuxes(const std::shared_ptr<SyntaxTree> tree, 
     return newTree;
 }
 
+void InputAdder::handle(const ModuleDeclarationSyntax& node) {
+    if (numInputs > 0 && node.header->ports == nullptr)
+        throw std::logic_error("module " + std::string(node.header->name.valueText()) +
+                               " has no port list to add select ports to");
+    if (numInputs <= 0 || node.header->ports->kind != SyntaxKind::NonAnsiPortList) {
+        visitDefault(node);
+        return;
+    }
+    // Non-ANSI: as MuxWirer, names at the back of the list, the declaration first
+    // in the body.
+    std::vector<std::string> names;
+    for (int i = 0; i < numInputs; i++)
+        names.push_back("pc_sel" + std::to_string(i));
+    auto& stub = parse(nonAnsiStub(names)).as<ModuleDeclarationSyntax>();
+    auto& from = stub.header->ports->as<NonAnsiPortListSyntax>().ports;
+    auto& into = node.header->ports->as<NonAnsiPortListSyntax>().ports;
+    for (size_t i = 0; i < from.size(); ++i) {
+        if (into.size() > 0 || i > 0)
+            insertAtBack(into, *from[i],
+                         commaAfter(i ? from[i - 1]->getLastToken() : into[into.size() - 1]->getLastToken(),
+                                    makeComma(), alloc, SingleSpace));
+        else
+            insertAtBack(into, *from[i]);
+    }
+    insertAtFront(node.members, *stub.members[0]);
+    visitDefault(node);
+}
+
 void InputAdder::handle(const PortListSyntax& node) {
-    if (node.kind == SyntaxKind::NonAnsiPortList || node.kind == SyntaxKind::WildcardPortList)
-        throw std::logic_error("Papercuts only supports ANSI port lists");
+    if (node.kind == SyntaxKind::WildcardPortList)
+        throw std::logic_error("Papercuts does not support wildcard port lists");
+    if (node.kind == SyntaxKind::NonAnsiPortList)
+        return; // handled with its module
 
     // With no muxes to control there is nothing to add. Falling through would
     // splice a bare "input logic " into the list, which parses cleanly but

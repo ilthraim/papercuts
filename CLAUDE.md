@@ -32,9 +32,15 @@ unused. Don't extend them without checking whether they should just be deleted.
 
 ## Build and test
 
-    cmake --build build -j 8                      # incremental
-    cmake --preset Release && cmake --build build # from scratch
+    cmake --build build-release -j 8              # incremental
     .venv/bin/python python/papercuts/tests/run_tests.py
+
+`build-release/` (Release) is the tree the working `.so` files come from.
+`build/` is configured with the Sanitize preset (Debug, ASAN+UBSAN): it also
+writes into `python/`, and an ASAN-linked module does not import in a plain
+Python (pyslang's stub step fails on `__asan_option_detect_stack_use_after_return`).
+Use it only deliberately. Both presets in CMakePresets.json name `build` as the
+binary dir; `build-release` was configured by hand.
 
 The suite is a plain runner, not pytest: each `test_*.py` exposes `run()` and
 raises on failure. Every test must pass (`PASSED: N/N`); the count grows as
@@ -51,7 +57,7 @@ so `import papercuts` and `import pyslang` both resolve into `python/`. The buil
 writes the compiled pieces there itself: `pypercuts.abi3.so` straight into
 `python/papercuts/` (`LIBRARY_OUTPUT_DIRECTORY`), and the whole `python/pyslang/`
 package (`__init__.py`, `pyslang.abi3.so` imported as `pyslang.pyslang`, stubs),
-which `copy_pyslang` deletes and re-creates on every build. `cmake --build build`
+which `copy_pyslang` deletes and re-creates on every build. `cmake --build build-release`
 + restarting the process is the whole C++ loop; `.py` edits are live.
 
 **Don't `pip install -e .`** scikit-build-core's editable mode installs an import
@@ -389,6 +395,17 @@ Other things worth knowing:
   positionally; front-inserted ports would shift every such connection.
   `InputAdder` also returns early on zero selects — falling through splices a
   bare `input logic ` that parses fine and swallows the next port's name.
+- **Non-ANSI modules** (`module m(a, b); input a; ...`; the original source
+  under `--in-situ`, 83 of the 108 freeze designs) get their selects, own and
+  forwarded alike, as names at the back of the port list plus an
+  `input wire pc_sel...;` declaration FIRST in the body (a select must be
+  declared before a mux reads it; `wire` so `` `default_nettype none`` accepts
+  it). `InputAdder`/`MuxWirer::handle(ModuleDeclarationSyntax)`. A module with no
+  port list (`module m;`) and selects to add is an error; a wildcard port list
+  too. `check_manifest` counts those body declarations as port list, finds the
+  header end by balanced parentheses (`)` and `;` may be on different lines) and
+  blanks comments first (a `D(4);` comment above the module once ended the
+  "header"). `test_mux_nonansi.py`.
 - `wire_mux_hierarchy` forwards child selects up as `pc_sel_<module>_<i>` and
   handles both named and positional instantiation.
 - Excluded and non-cut-target modules are skipped by the mux pass.

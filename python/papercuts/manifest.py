@@ -113,11 +113,62 @@ def write_manifest(manifest: dict, output_dir: str) -> str:
     return path
 
 
+# The select declarations the muxer puts in the body of a non-ANSI module
+# (`module m(a, pc_sel0); input wire pc_sel0; ...`): part of the port list.
+_NON_ANSI_SELECT_DECL = re.compile(r"\binput\s+wire\s+pc_sel\w*(?:\s*,\s*pc_sel\w*)*\s*;")
+
+
+_COMMENT_OR_STRING = re.compile(r'"(?:\\.|[^"\\\n])*"|//[^\n]*|/\*.*?\*/', re.S)
+
+
+def _header_end(text: str) -> int:
+    """Index of the `;` ending the first module header (`module m #(...) (...) ;`, any spacing; comments
+    already blanked), or -1."""
+    m = re.search(r"\bmodule\s+(?:\\\S+|\w+)\s*", text)
+    if not m:
+        return -1
+    i = m.end()
+
+    def balanced(i: int) -> int:  # text[i] == "(": index past its matching ")"
+        depth = 0
+        for j in range(i, len(text)):
+            if text[j] == "(":
+                depth += 1
+            elif text[j] == ")":
+                depth -= 1
+                if depth == 0:
+                    return j + 1
+        return -1
+
+    for opener in ("#", "("):
+        while i < len(text) and text[i].isspace():
+            i += 1
+        if text.startswith(opener, i):
+            if opener == "#":
+                i += 1
+                while i < len(text) and text[i].isspace():
+                    i += 1
+            i = balanced(i)
+            if i < 0:
+                return -1
+    while i < len(text) and text[i].isspace():
+        i += 1
+    return i if text.startswith(";", i) else -1
+
+
 def _split_header(text: str) -> tuple[str, str]:
     """(port list, body) of a module's source. Ports are declared in the header,
-    so a select that appears only there drives nothing."""
-    i = text.find(");")
-    return (text, "") if i < 0 else (text[:i], text[i:])
+    or for a non-ANSI module by the select declarations in the body, so a select
+    that appears only there drives nothing."""
+    # Comments out first: one ahead of the module (`t1:=D(0) + D(4);`, opencores
+    # fft) would otherwise end the "header" early.
+    text = _COMMENT_OR_STRING.sub(lambda m: m.group(0) if m.group(0).startswith('"') else " ", text)
+    i = _header_end(text)
+    if i < 0:
+        return text, ""
+    head, body = text[:i], text[i:]
+    decls = _NON_ANSI_SELECT_DECL.findall(body)
+    return head + "\n" + "\n".join(decls), _NON_ANSI_SELECT_DECL.sub("", body)
 
 
 def check_manifest(manifest: dict, muxed_text: dict[str, str] | None = None) -> list[str]:

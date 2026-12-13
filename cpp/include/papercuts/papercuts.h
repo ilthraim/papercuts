@@ -163,6 +163,7 @@ class InputAdder: public SyntaxRewriter<InputAdder> {
 private:
     int numInputs = 0;
 public:
+    void handle(const ModuleDeclarationSyntax& node);
     void handle(const PortListSyntax& node);
     std::shared_ptr<SyntaxTree> addInputs(std::shared_ptr<SyntaxTree> tree, int numInputs);
 };
@@ -380,6 +381,7 @@ public:
     std::shared_ptr<SyntaxTree> wire(
         const std::shared_ptr<SyntaxTree> tree, const std::vector<std::string>& extraPorts,
         const std::map<std::string, std::vector<std::pair<std::string, std::string>>>& conns);
+    void handle(const ModuleDeclarationSyntax& node);
     void handle(const PortListSyntax& node);
     void handle(const HierarchyInstantiationSyntax& node);
 };
