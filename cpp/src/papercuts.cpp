@@ -1666,6 +1666,8 @@ void BitShrinkCollector::handle(const ModuleDeclarationSyntax& node) {
 }
 
 void BitShrinkCollector::handle(const DeclaratorSyntax& node) {
+    if (constants && constants->contains(node))
+        return; // a constant function's local
     // The data/net redeclaration of a non-ANSI port; see nonAnsiPorts.
     if (nonAnsiPorts.contains(std::string(node.name.valueText())))
         return;
@@ -1762,9 +1764,107 @@ void BitShrinkCollector::handle(const DeclaratorSyntax& node) {
 
 std::vector<BitShrinkTarget> BitShrinkCollector::getFoundNodes(
     const std::shared_ptr<SyntaxTree> tree) {
+    ConstantContexts cc(tree->root());
+    constants = &cc;
     tree->root().visit(*this);
+    constants = nullptr;
 
     return this->shrinkNodes;
+}
+
+// MARK: ConstantContexts
+namespace {
+struct FunctionsAndCalls : public SyntaxVisitor<FunctionsAndCalls> {
+    std::unordered_map<std::string, std::vector<const SyntaxNode*>> functions;
+    std::vector<std::pair<const SyntaxNode*, std::string>> calls;
+    void handle(const FunctionDeclarationSyntax& node) {
+        if (auto* id = node.prototype->name->as_if<IdentifierNameSyntax>())
+            functions[std::string(id->identifier.valueText())].push_back(&node);
+        visitDefault(node);
+    }
+    void handle(const InvocationExpressionSyntax& node) {
+        if (auto* id = node.left->as_if<IdentifierNameSyntax>())
+            calls.emplace_back(&node, std::string(id->identifier.valueText()));
+        visitDefault(node);
+    }
+};
+} // namespace
+
+ConstantContexts::ConstantContexts(const SyntaxNode& root) {
+    FunctionsAndCalls fc;
+    root.visit(fc);
+    // A function called from a constant context is a constant function; calls in its
+    // body are then in one too. To a fixed point.
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (const auto& [call, name] : fc.calls) {
+            auto f = fc.functions.find(name);
+            if (f == fc.functions.end() || !contains(*call))
+                continue;
+            for (const auto* decl : f->second)
+                changed |= constFunctions.insert(decl).second;
+        }
+    }
+}
+
+bool ConstantContexts::contains(const SyntaxNode& node) const {
+    for (const SyntaxNode* cur = &node; cur; cur = cur->parent) {
+        switch (cur->kind) {
+        case SyntaxKind::ParameterDeclaration:
+        case SyntaxKind::TypeParameterDeclaration:
+        case SyntaxKind::ParameterValueAssignment:
+        case SyntaxKind::DefParam:
+        case SyntaxKind::VariableDimension:
+        case SyntaxKind::EnumType:
+            return true;
+        case SyntaxKind::FunctionDeclaration:
+            if (constFunctions.contains(cur))
+                return true;
+            break;
+        default:
+            break;
+        }
+        const SyntaxNode* p = cur->parent;
+        if (!p)
+            break;
+        switch (p->kind) {
+        case SyntaxKind::IfGenerate:
+            if (p->as<IfGenerateSyntax>().condition.get() == cur)
+                return true;
+            break;
+        case SyntaxKind::CaseGenerate:
+            if (p->as<CaseGenerateSyntax>().condition.get() == cur)
+                return true;
+            break;
+        case SyntaxKind::StandardCaseItem:
+            if (p->parent && p->parent->kind == SyntaxKind::CaseGenerate &&
+                p->as<StandardCaseItemSyntax>().clause.get() != cur)
+                return true;
+            break;
+        case SyntaxKind::LoopGenerate: {
+            const auto& lg = p->as<LoopGenerateSyntax>();
+            if (lg.initialExpr.get() == cur || lg.stopExpr.get() == cur || lg.iterationExpr.get() == cur)
+                return true;
+            break;
+        }
+        case SyntaxKind::MultipleConcatenationExpression:
+            if (p->as<MultipleConcatenationExpressionSyntax>().expression.get() == cur)
+                return true;
+            break;
+        case SyntaxKind::CastExpression:
+            if (p->as<CastExpressionSyntax>().left.get() == cur)
+                return true;
+            break;
+        case SyntaxKind::AscendingRangeSelect:
+        case SyntaxKind::DescendingRangeSelect:
+            if (p->as<RangeSelectSyntax>().right.get() == cur)
+                return true;
+            break;
+        default:
+            break;
+        }
+    }
+    return false;
 }
 
 // MARK: ConstForceCollector
@@ -1968,6 +2068,8 @@ void ConstForceMuxer::handle(const IdentifierNameSyntax& node) {
 }
 
 void ConstForceCollector::handle(const DeclaratorSyntax& node) {
+    if (constants && constants->contains(node))
+        return; // a constant function's local
     // An unpacked array (`wire logic w[8:0]`) is not one bit whatever its packed
     // type: forcing it is no cut (a literal in place of an array read does not
     // compile, nor does the muxed companion `w_papercuts = sel ? 1'b1 : w`;
@@ -2016,7 +2118,10 @@ void ConstForceCollector::handle(const DeclaratorSyntax& node) {
 
 std::vector<const DeclaratorSyntax*> ConstForceCollector::getFoundNodes(
     const std::shared_ptr<SyntaxTree> tree) {
+    ConstantContexts cc(tree->root());
+    constants = &cc;
     tree->root().visit(*this);
+    constants = nullptr;
     return this->foundNodes;
 }
 
@@ -2376,13 +2481,18 @@ std::vector<std::shared_ptr<SyntaxTree>> TernaryRemover::removeAllTernaries() {
 }
 
 void TernaryCollector::handle(const ConditionalExpressionSyntax& node) {
+    if (constants && constants->contains(node))
+        return; // and everything under it
     this->foundNodes.emplace_back(&node);
     this->visitDefault(node);
 }
 
 std::vector<const ConditionalExpressionSyntax*> TernaryCollector::getFoundNodes(
     const std::shared_ptr<SyntaxTree> tree) {
+    ConstantContexts cc(tree->root());
+    constants = &cc;
     tree->root().visit(*this);
+    constants = nullptr;
 
     return this->foundNodes;
 }
@@ -2496,6 +2606,8 @@ void IfCollector::handle(const ProceduralBlockSyntax& node) {
 }
 
 void IfCollector::handle(const ConditionalStatementSyntax& node) {
+    if (constants && constants->contains(node))
+        return;
     if (!asyncEdgeSignals.empty()) {
         IdentifierNameCollector inc;
         node.predicate->visit(inc);
@@ -2513,7 +2625,10 @@ void IfCollector::handle(const ConditionalStatementSyntax& node) {
 }
 
 std::vector<const ConditionalStatementSyntax*> IfCollector::getFoundNodes(const std::shared_ptr<SyntaxTree> tree) {
+    ConstantContexts cc(tree->root());
+    constants = &cc;
     tree->root().visit(*this);
+    constants = nullptr;
 
     return this->foundNodes;
 }
@@ -2563,6 +2678,8 @@ std::vector<std::shared_ptr<SyntaxTree>> CaseRemover::removeAllCases() {
 }
 
 void CaseCollector::handle(const CaseStatementSyntax& node) {
+    if (constants && constants->contains(node))
+        return;
     bool hasDefault = false;
     for (auto item : node.items) {
         if (item->kind == SyntaxKind::DefaultCaseItem) {
@@ -2584,7 +2701,10 @@ void CaseCollector::handle(const CaseStatementSyntax& node) {
 
 std::vector<std::pair<const CaseStatementSyntax*, size_t>> CaseCollector::getFoundNodes(
     const std::shared_ptr<SyntaxTree> tree) {
+    ConstantContexts cc(tree->root());
+    constants = &cc;
     tree->root().visit(*this);
+    constants = nullptr;
 
     return this->foundNodes;
 }
@@ -2691,6 +2811,8 @@ std::vector<std::shared_ptr<SyntaxTree>> BinopRemover::removeAllBinops() {
 }
 
 void BinopCollector::handle(const BinaryExpressionSyntax& node) {
+    if (constants && constants->contains(node))
+        return;
     // In conditions-only mode, skip binops that aren't inside a conditional's
     // predicate (predicateDepth tracks ConditionalPredicateSyntax nesting). We
     // still descend so nested binops -- including those deeper in a condition,
@@ -2715,7 +2837,10 @@ void BinopCollector::handle(const ConditionalPredicateSyntax& node) {
 
 std::vector<std::pair<const BinaryExpressionSyntax*, bool>> BinopCollector::getFoundNodes(
     const std::shared_ptr<SyntaxTree> tree) {
+    ConstantContexts cc(tree->root());
+    constants = &cc;
     tree->root().visit(*this);
+    constants = nullptr;
 
     return this->foundNodes;
 }

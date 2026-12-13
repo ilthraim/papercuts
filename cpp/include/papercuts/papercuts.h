@@ -456,8 +456,27 @@ public:
     size_t getCutCount() const { return cutCount; }
 };
 
+// The parts of a tree evaluated at elaboration time: a parameter's value (in a
+// parameter port list, a localparam, an instance's #(...) override, a defparam), a
+// declaration's dimensions and enum values, a generate if/case condition, case
+// generate item and loop header, a replication count, an indexed part-select's
+// width, a cast's width, and the body of a function called from any of them
+// (transitively, by name). Elaboration folds them, so elaborated designs have none
+// left that matter; in situ they are the original's. A cut there would be fine as
+// text, but no select can drive it, so no family enumerates one (every collector
+// skips them, and the muxer takes its bands from the same collectors).
+class ConstantContexts {
+public:
+    explicit ConstantContexts(const SyntaxNode& root);
+    bool contains(const SyntaxNode& node) const;
+
+private:
+    std::unordered_set<const SyntaxNode*> constFunctions; // FunctionDeclarationSyntax
+};
+
 class BitShrinkCollector : public SyntaxVisitor<BitShrinkCollector> {
 private:
+    const ConstantContexts* constants = nullptr; // set by getFoundNodes
     std::vector<BitShrinkTarget> shrinkNodes; // One entry per shrinkable packed dimension
     // Signal name -> the (left, right) each of its packed dimensions actually
     // evaluates to, outermost dimension first, for ranges whose bounds are not
@@ -577,6 +596,7 @@ public:
 
 class TernaryCollector : public SyntaxVisitor<TernaryCollector> {
 private:
+    const ConstantContexts* constants = nullptr; // set by getFoundNodes
     std::vector<const ConditionalExpressionSyntax*> foundNodes;
 
 public:
@@ -610,6 +630,7 @@ public:
 // the one the pattern depends on.
 class IfCollector : public SyntaxVisitor<IfCollector> {
 private:
+    const ConstantContexts* constants = nullptr; // set by getFoundNodes
     std::vector<const ConditionalStatementSyntax*> foundNodes;
     // Signals carrying an edge in the enclosing block's event list, when there is
     // more than one such event (which is what makes the block asynchronous).
@@ -638,6 +659,7 @@ public:
 
 class CaseCollector : public SyntaxVisitor<CaseCollector> {
 private:
+    const ConstantContexts* constants = nullptr; // set by getFoundNodes
     std::vector<std::pair<const CaseStatementSyntax*, size_t>> foundNodes; // Only for case statements with a default
 
 public:
@@ -662,6 +684,7 @@ public:
 
 class BinopCollector : public SyntaxVisitor<BinopCollector> {
 private:
+    const ConstantContexts* constants = nullptr; // set by getFoundNodes
     std::vector<std::pair<const BinaryExpressionSyntax*, bool>> foundNodes; // (binary expr, keepLeft); shifts keep-left only
     // When true, only collect binops that sit inside the condition of an `if`
     // statement or ternary (`?:`) -- i.e. within a ConditionalPredicateSyntax.
@@ -722,6 +745,7 @@ public:
 // MARK: ForceConst
 class ConstForceCollector : public SyntaxVisitor<ConstForceCollector> {
 private:
+    const ConstantContexts* constants = nullptr; // set by getFoundNodes
     std::vector<const DeclaratorSyntax*> foundNodes; // 1-bit scalar logic/reg/bit + nets
 
 public:

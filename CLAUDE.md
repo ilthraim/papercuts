@@ -226,6 +226,17 @@ Six families, `CUT_FAMILIES` in `__main__.py`:
 
     bitshrink, ternary, if, case, binop, force-const
 
+**No cut in an elaboration-time constant expression** (`ConstantContexts`, used by
+every collector, so cutter and muxer agree): parameter values (port list,
+localparam, `#(...)` override, defparam), declaration dimensions and enum values,
+generate if/case conditions and case-generate items, loop-generate headers,
+replication counts, indexed part-select widths (not bases), cast widths, and the
+bodies of functions called from any of them (by name, transitively; their locals
+are not bit-shrink or force targets either). Only in situ does this remove cuts:
+elaboration folds them all. Before 2026-12-13 the in-situ muxed source of 7 of 102
+freeze designs did not compile (a select in a localparam, a dimension, a generate
+condition, a constant function). `test_constant_contexts.py`.
+
 **The index ordering contract.** `Papercutter::cutInfo()` must emit descriptions
 in exactly the order `cutAll()` produces trees, so index `i` means the same cut
 everywhere. The order is *not* the `CUT_FAMILIES` order:
