@@ -80,12 +80,14 @@ NB_MODULE(pypercuts, m) {
            const std::unordered_map<std::string, std::vector<std::pair<int, int>>>& symbolicRanges,
            bool shrinkWithIntermediate, const papercuts::PortDirections& portDirections,
            const std::optional<std::vector<size_t>>& allow, const std::unordered_map<size_t, int>& amounts,
-           bool constPriority) {
-            std::vector<size_t> inserted;
+           bool constPriority, bool identity) {
+            std::vector<size_t> inserted, ident;
             auto tr = papercuts::insertMuxes(tree, bitMux, ternaryMux, ifMux, caseMux, binopMux,
                                              constForceMux, binopsInConditionsOnly, symbolicRanges,
                                              shrinkWithIntermediate, &inserted, portDirections, allow,
-                                             amounts, constPriority);
+                                             amounts, constPriority, &ident);
+            if (identity)
+                return nb::make_tuple(standalone(tr), inserted, ident);
             return nb::make_tuple(standalone(tr), inserted);
         },
         nb::arg("tree"),
@@ -102,8 +104,11 @@ NB_MODULE(pypercuts, m) {
         nb::arg("allow") = nb::none(),
         nb::arg("amounts") = std::unordered_map<size_t, int>{},
         nb::arg("constPriority") = true,
+        nb::arg("identity") = false,
         "insert_muxes, plus the sorted select numbers a control was actually emitted for. "
-        "Every index below the port count is reserved; the ones missing here drive nothing."
+        "Every index below the port count is reserved; the ones missing here drive nothing. "
+        "With identity=True, also the sorted identity selects: chosen bit-shrinks muxed at their "
+        "reads where no read needed a rewrite, so the muxed design is the cut for either value."
     );
 
     m.def("get_instantiated_modules", &papercuts::getInstantiatedModules,

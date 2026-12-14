@@ -467,7 +467,7 @@ std::shared_ptr<SyntaxTree> insertMuxes(const std::shared_ptr<SyntaxTree> tree, 
                                         const PortDirections& portDirections,
                                         const std::optional<std::vector<size_t>>& allow,
                                         const std::unordered_map<size_t, int>& amounts,
-                                        bool constPriority) {
+                                        bool constPriority, std::vector<size_t>* identityOut) {
     std::shared_ptr<SyntaxTree> newTree = tree;
     std::vector<std::shared_ptr<SyntaxTree>> keepAlive;
 
@@ -613,6 +613,12 @@ std::shared_ptr<SyntaxTree> insertMuxes(const std::shared_ptr<SyntaxTree> tree, 
         std::sort(sels.begin(), sels.end());
         sels.erase(std::unique(sels.begin(), sels.end()), sels.end());
         *insertedOut = std::move(sels);
+    }
+    if (identityOut) {
+        auto sels = context.identitySelects;
+        std::sort(sels.begin(), sels.end());
+        sels.erase(std::unique(sels.begin(), sels.end()), sels.end());
+        *identityOut = std::move(sels);
     }
 
     InputAdder IA;
@@ -1434,15 +1440,19 @@ void BitMuxer::planReadSites(const std::shared_ptr<SyntaxTree>& tree,
             readSiteRewrites[node] = text;
             all += text + " ";
         }
-        // A select no read mentions controls nothing: it stays inert.
+        // A select no read mentions controls nothing. Every read of the site was
+        // written (site.ok), so none of them reaches the bits this select drops: the
+        // muxed design is the cut for either value, and the select is an identity.
         for (size_t i : site.idx) {
             std::string sel = "pc_sel" + std::to_string(baseSel + i);
+            bool used = false;
             for (size_t pos = 0; (pos = all.find(sel, pos)) != std::string::npos; pos += sel.size()) {
                 if (pos + sel.size() < all.size() && std::isdigit(static_cast<unsigned char>(all[pos + sel.size()])))
                     continue;
-                context.insertedSelects.push_back(baseSel + i);
+                used = true;
                 break;
             }
+            (used ? context.insertedSelects : context.identitySelects).push_back(baseSel + i);
         }
     }
 }

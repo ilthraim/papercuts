@@ -94,6 +94,7 @@ class MuxBuild:
     amounts: dict[str, dict[int, int]]            # module -> bit-shrink amounts muxed
     forwarded: dict[str, list[tuple[str, int]]]   # module -> (module, select) it carries for those below
     renames: dict[str, str]                       # module -> its muxed name ({} with no suffix)
+    identity: dict[str, set[int]]                 # module -> chosen selects whose mux is the identity
 
 
 def build_muxed(conc_trees, targets: set[str], *, fams: set[str],
@@ -114,6 +115,7 @@ def build_muxed(conc_trees, targets: set[str], *, fams: set[str],
     # 0..N-1 are reserved ports that drive nothing; the manifest reports them
     # as `inserted: false` so no consumer mistakes one for a testable cut.
     inserted_by: dict[str, set[int]] = {}
+    identity_by: dict[str, set[int]] = {}
     amounts: dict[str, dict[int, int]] = {}
     for tree, name in conc_trees:
         # An excluded or non-target module is never cut, so it has no selects to
@@ -121,7 +123,7 @@ def build_muxed(conc_trees, targets: set[str], *, fams: set[str],
         # kept verbatim.
         if name not in targets:
             continue
-        rewrite, inserted = insert_muxes_report(
+        rewrite, inserted, identity = insert_muxes_report(
             SyntaxTree.fromText(print_tree(tree)),
             "bitshrink" in fams, "ternary" in fams, "if" in fams,
             caseMux="case" in fams,
@@ -136,9 +138,11 @@ def build_muxed(conc_trees, targets: set[str], *, fams: set[str],
             # The cutter's const priority (pc.const_priority), which the muxes
             # reproduce: a force select gates the binop/case cuts it drops.
             constPriority=const_priority,
+            identity=True,
         )
         muxed[name] = rewrite
         inserted_by[name] = set(inserted)
+        identity_by[name] = set(identity)
         amounts[name] = {} if chosen is None else chosen.get(name, ([], {}))[1]
 
     # Wire the selects up the hierarchy. A cut belongs to a module DEFINITION,
@@ -197,7 +201,7 @@ def build_muxed(conc_trees, targets: set[str], *, fams: set[str],
         with open(muxed_path, "w") as f:
             f.write(print_tree(tree_))
         files[name] = muxed_path
-    return MuxBuild(files, inserted_by, amounts, fwd, renames)
+    return MuxBuild(files, inserted_by, amounts, fwd, renames, identity_by)
 
 
 # MARK: Module context
@@ -254,7 +258,7 @@ def write_papercuts_log(
     ``joint`` is the one check of the whole consolidated design under
     --method cegis-comb.
 
-    ``closure`` (--subset-closure): {cut: "free" | "pinned" | "dropped"} for the
+    ``closure`` (--subset-closure): {cut: "free" | "pinned" | "dropped" | "unmuxable"} for the
     kept cuts; rows gain a `closure` column ('-' for a cut not kept).
     """
     total = sum(len(m.runs) for m in modules)
@@ -942,8 +946,8 @@ async def main():
         "equivalent to the original, for a design-space search over the cuts "
         "(papercuts/subset.py). Pinned cuts go on or off together. Writes "
         "outputs/subset_closure.json. Needs -e, --method fv, the jg backend, --clock, "
-        "--reset as a signal or its negation, and yosys with the slang plugin; not "
-        "available with --in-situ. Uses --chain-group-limit, --chain-group-size and "
+        "--reset as a signal or its negation, and yosys with the slang plugin. With "
+        "--in-situ the golden side is outputs/orig. Uses --chain-group-limit, --chain-group-size and "
         "--chain-retry-limit (single selects, step 0 and the pin-0 check). Scans and "
         "groups run at --jasper-engines; single selects, step 0 and the pin-0 check run "
         "with no engine cap, two at a time.",
@@ -1578,6 +1582,7 @@ async def main():
             muxed_files=mb.files,
             golden_files=golden_files,
             inserted=mb.inserted,
+            identity=mb.identity,
             amounts=mb.amounts,
             forwarded=mb.forwarded,
             base_dir=output_dir,
@@ -1893,7 +1898,7 @@ async def subset_closure_phase(args, *, kept: dict, modules, conc_trees, only_fa
                                port_directions, ctree_dir, output_dir, top_name, backend, results_path, tracker,
                                semaphore, source: str) -> dict:
     """Mux the kept cuts, run papercuts.subset on them, and write outputs/subset_closure.json. Returns {cut: "free" |
-    "pinned" | "dropped"} for papercuts.log. Any closure error ends the run (after writing what is known)."""
+    "pinned" | "dropped" | "unmuxable"} for papercuts.log. Any closure error ends the run (after writing what is known)."""
     from papercuts import subset
     fams = only_families if only_families is not None else set(CUT_FAMILIES)
     by_mod = {m.name: m for m in modules}
@@ -1924,7 +1929,8 @@ async def subset_closure_phase(args, *, kept: dict, modules, conc_trees, only_fa
     manifest = build_manifest(mode="in-situ" if args.in_situ else "elaborated", top=top_name, suffix=suffix,
                               modules=modules,
                               muxed_names=mb.renames, muxed_files=mb.files, golden_files=golden_files,
-                              inserted=mb.inserted, amounts=mb.amounts, forwarded=mb.forwarded,
+                              inserted=mb.inserted, identity=mb.identity, amounts=mb.amounts,
+                              forwarded=mb.forwarded,
                               base_dir=output_dir, clock=args.clock, reset=args.reset)
     problems = check_manifest(manifest, muxed_text={n: open(p).read() for n, p in mb.files.items()})
     if problems:
@@ -1934,13 +1940,25 @@ async def subset_closure_phase(args, *, kept: dict, modules, conc_trees, only_fa
     ports = subset.top_ports(manifest)
     port_of = {(m, i): p for p, (m, i, _) in ports.items()}
     cut_of = {p: k for k, p in port_of.items()}
-    selects = []
+    # A kept cut whose mux is the identity (mb.identity) needs no select: the muxed design is that cut whether it
+    # is on or off, so every certified subset holds with it either way; it is kept free. Any other kept cut with
+    # no select cannot be varied by the muxed design (a bit-shrink of an unpacked array read whole, say), so the
+    # closure cannot certify it: it is dropped before the closure starts and reported as unmuxable.
+    selects, identity, unmuxable = [], [], []
     for k in order:
         p = port_of.get(k)
-        if p is None or not ports[p][2]:
-            raise SystemExit(f"FATAL: subset closure: kept cut {k[0]}#{k[1]} ({ctype(k)}) has no select in the "
-                             "muxed design")
-        selects.append(p)
+        if p is not None and ports[p][2]:
+            selects.append(p)
+        elif k[1] in mb.identity.get(k[0], set()):
+            identity.append(k)
+        else:
+            unmuxable.append(k)
+    if identity:
+        status(f"Subset closure: {len(identity)} kept cut(s) need no select (the mux is the identity): "
+               + ", ".join(f"{m}#{i}" for m, i in identity))
+    if unmuxable:
+        status(f"Subset closure: dropping {len(unmuxable)} kept cut(s) the muxed design cannot vary: "
+               + ", ".join(f"{m}#{i} ({ctype((m, i))})" for m, i in unmuxable))
 
     reset_name, reset_active = subset.check_options(clocks=clock_list(args.clock), reset=args.reset)
     sess = subset.Session(manifest=manifest, base_dir=output_dir, golden_files=sorted(golden_files.values()),
@@ -1953,7 +1971,10 @@ async def subset_closure_phase(args, *, kept: dict, modules, conc_trees, only_fa
                              results_path=results_path, tracker=tracker, log=status)
 
     def desc(p):
-        m, i = cut_of[p]
+        return desc_cut(cut_of[p], p)
+
+    def desc_cut(k, p):
+        m, i = k
         t, line = by_mod[m].cut_infos[i]
         return {"module": m, "idx": i, "type": t, "line": line, "amount": kept[(m, i)], "select": p}
 
@@ -1976,8 +1997,9 @@ async def subset_closure_phase(args, *, kept: dict, modules, conc_trees, only_fa
     multi = len(res.pinned) > 1
     out.update({
         "pinned": [desc(p) for p in res.pinned],
-        "kept": [desc(p) for p in res.kept],
+        "kept": [desc(p) for p in res.kept] + [{**desc_cut(k, None), "identity": True} for k in identity],
         "dropped": [{**desc(d["select"]), **{k: v for k, v in d.items() if k != "select"}} for d in res.dropped],
+        "unmuxable": [desc_cut(k, None) for k in unmuxable],
         "versions": {
             "pin1": {"pinned_value": 1, "certifies": "every subset of kept, with every pinned cut",
                      "by": "chain from the original design (in situ)" if args.in_situ
@@ -1991,12 +2013,17 @@ async def subset_closure_phase(args, *, kept: dict, modules, conc_trees, only_fa
     })
     with open(path, "w") as f:
         json.dump(out, f, indent=1)
-    status(f"Subset closure CERTIFIED: {len(res.kept)} free + {len(res.pinned)} pinned of {len(kept)} kept cuts"
+    status(f"Subset closure CERTIFIED: {len(res.kept) + len(identity)} free + {len(res.pinned)} pinned of {len(kept)} "
+           "kept cuts"
+           + (f" ({len(identity)} free without a select)" if identity else "")
            + (f", dropped {', '.join(d['select'] for d in res.dropped)}" if res.dropped else "")
+           + (f", {len(unmuxable)} unmuxable dropped" if unmuxable else "")
            + f". Written to {path}")
     states = {cut_of[p]: "free" for p in res.kept}
     states.update({cut_of[p]: "pinned" for p in res.pinned})
     states.update({cut_of[d["select"]]: "dropped" for d in res.dropped})
+    states.update({k: "free" for k in identity})
+    states.update({k: "unmuxable" for k in unmuxable})
     return states
 
 

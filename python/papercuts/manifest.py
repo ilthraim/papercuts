@@ -20,7 +20,8 @@ Shape (version 2), paths relative to the manifest's own directory:
          "golden_file": "...", "muxed_file": "...",
          "cuts": [{"index": 0, "type": "ternary(keep-false)", "line": 12,
                    "port": "pc_sel0", "inserted": true}, ...],
-                  (an inserted bitshrink cut also has "amount": the bits its mux drops)
+                  (an inserted bitshrink cut also has "amount": the bits its mux drops;
+                   an identity one has "identity": true and its "amount" too)
          "exclusive": [[0, 1]],
          "forwarded": [{"port": "pc_sel_<child>_<i>", "module": "<child>", "index": i}]}}}
 
@@ -42,6 +43,12 @@ indices stay aligned) but drives nothing: a family turned off with
 bit-shrink. Such a cut was never exercised by the muxed design, and a consumer
 must not treat it as proven. Under --mux-cuts every cut outside the chosen set is
 inert in the same way: the muxed design then varies exactly that set.
+
+`identity: true` (with `inserted: false`) marks a chosen bit-shrink whose mux is
+the identity: it is muxed at its reads and no read reaches the bits it drops, so
+the muxed design equals the cut whatever the select. Its select drives nothing,
+like an inert one, but the cut IS carried by the muxed design, on or off (a
+function-local `reg [24:0] tmp` read only as `tmp[23:20]`, opencores qnr).
 """
 
 from __future__ import annotations
@@ -61,7 +68,8 @@ def build_manifest(*, mode: str, top: str, suffix: str, modules, muxed_names: di
                    muxed_files: dict[str, str], golden_files: dict[str, str],
                    inserted: dict[str, set[int]], forwarded: dict[str, list[tuple[str, int]]],
                    base_dir: str, clock: list[str] | None = None, reset: str | None = None,
-                   amounts: dict[str, dict[int, int]] | None = None) -> dict:
+                   amounts: dict[str, dict[int, int]] | None = None,
+                   identity: dict[str, set[int]] | None = None) -> dict:
     """`modules` is the pipeline's ModuleCuts list; only those that were muxed appear."""
     def rel(p):
         return os.path.relpath(p, base_dir)
@@ -75,8 +83,11 @@ def build_manifest(*, mode: str, top: str, suffix: str, modules, muxed_names: di
         cuts = [{"index": i, "type": ctype, "line": line,
                  "port": f"pc_sel{i}", "inserted": i in ins}
                 for i, (ctype, line) in enumerate(mod.cut_infos)]
+        ident = (identity or {}).get(mod.name, set())
         for c in cuts:
-            if c["inserted"] and c["type"] == "bitshrink":
+            if c["index"] in ident:
+                c["identity"] = True
+            if (c["inserted"] or c.get("identity")) and c["type"] == "bitshrink":
                 c["amount"] = amt.get(c["index"], 1)  # bits the mux drops (--mux-cuts)
         exclusive = [list(p) for p in (mod.pc.cut_pairs() if mod.pc is not None else [])]
         fwd = [{"port": f"pc_sel_{child}_{idx}", "module": child, "index": idx}
@@ -175,7 +186,8 @@ def check_manifest(manifest: dict, muxed_text: dict[str, str] | None = None) -> 
     """Consistency problems, as human-readable lines. Empty means sound.
 
     Structural checks always run: cut lists in index order, exclusive pairs and
-    forwarded entries naming cuts that exist.
+    forwarded entries naming cuts that exist, an identity mark only on a bit-shrink
+    that is not inserted.
 
     Given `muxed_text` (module -> the source actually written), it also checks the
     manifest against that source: one select port per cut, every cut marked
@@ -215,6 +227,10 @@ def check_manifest(manifest: dict, muxed_text: dict[str, str] | None = None) -> 
                     problems.append(f"{name}: cut {i} is marked inserted but pc_sel{i} drives nothing")
                 if not cut["inserted"] and i in used:
                     problems.append(f"{name}: cut {i} is marked reserved but pc_sel{i} is used")
+        for cut in m["cuts"]:
+            if cut.get("identity") and (cut["inserted"] or cut["type"] != "bitshrink"):
+                problems.append(f"{name}: cut {cut['index']} is marked identity but is "
+                                + ("inserted" if cut["inserted"] else cut["type"]))
         for f in m["forwarded"]:
             child = manifest["modules"].get(f["module"])
             if child is None:

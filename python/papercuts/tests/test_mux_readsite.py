@@ -132,6 +132,38 @@ def run():
         assert inserted == [], (why, inserted, print_tree(t))
         assert f"pc_sel{i}" not in print_tree(t).split(");", 1)[1], (why, print_tree(t))
 
+    # every read inside the kept bits: nothing to rewrite, so the mux is the identity (opencores qnr's function-local
+    # `reg [24:0] tmp` read only as tmp[23:20]). The select is reported as identity, not inserted, drives nothing,
+    # and the muxed design equals the cut with it either way. Dropping bit 5 too makes it an ordinary read-site mux.
+    from papercuts.manifest import check_manifest
+    isrc = SRC.replace("f = {t[7:5], t[2:0]};", "f = t[5:0];")
+    ipc = Papercutter(SyntaxTree.fromText(isrc))
+    tcut = next(i for i, (k, _) in enumerate(ipc.cut_info()) if k == "bitshrink" and _decl_of(ipc, i) == "t")
+    for amount, ident in ((1, True), (2, True), (3, False)):
+        t, ins, idn = insert_muxes_report(SyntaxTree.fromText(isrc), True, False, False, allow=[tcut],
+                                          amounts={tcut: amount}, identity=True)
+        muxed = print_tree(t)
+        assert (ins, idn) == (([], [tcut]) if ident else ([tcut], [])), (amount, ins, idn)
+        n = len(ipc.cut_info())
+        man = {"modules": {"r": {"cuts": [{"index": i, "type": k, "line": ln, "port": f"pc_sel{i}",
+                                            "inserted": i in ins, **({"identity": True} if i in idn else {})}
+                                           for i, (k, ln) in enumerate(ipc.cut_info())],
+                                  "exclusive": [], "forwarded": []}}}
+        assert check_manifest(man, muxed_text={"r": muxed}) == [], (amount, check_manifest(man, {"r": muxed}))
+        if shutil.which("yosys"):
+            cut = ipc.cut_index_text([tcut], {tcut: amount})
+            for on in (0, 1):  # identity: the cut either way; otherwise the cut on, the original off
+                want = cut if ident or on else isrc
+                assert _equal(want, muxed, {tcut: on}), f"t by {amount}, select {on}: muxed wrong\n{want}\n{muxed}"
+                proved += 1
+    bad = dict(man["modules"]["r"])  # an identity mark on an inserted cut is inconsistent
+    bad["cuts"] = [dict(c, identity=True) if c["index"] == tcut else c for c in bad["cuts"]]
+    assert any("marked identity" in p for p in check_manifest({"modules": {"r": bad}})), bad["cuts"][tcut]
+    # a variable select is a read the muxer cannot write: inert, not identity
+    t, ins, idn = insert_muxes_report(SyntaxTree.fromText(isrc.replace("f = t[5:0];", "f = t[k +: 6];")), True,
+                                      False, False, allow=[tcut], amounts={tcut: 1}, identity=True)
+    assert (ins, idn) == ([], []), (ins, idn)
+
     # a loop variable is not a bit-shrink target at all, in the cutter or the muxer:
     # unrolled at elaboration it is no hardware, and narrowed or muxed it changes
     # (or makes select-dependent) the iteration count
@@ -149,7 +181,7 @@ def run():
         assert "cnt_papercuts" not in body and not re.search(r"\? \S+ : cnt\[", body), body  # no cnt read muxed
 
     print(f"  test_mux_readsite: OK (blocking-written, function-local and unpacked shrinks muxed at each read; "
-          f"{proved} yosys proofs of muxed == narrow cut (on) / original (off); unexpressible reads leave it inert; loop variables are not targets)")
+          f"{proved} yosys proofs of muxed == narrow cut (on) / original (off); a read only inside the kept bits is an identity mux; unexpressible reads leave it inert; loop variables are not targets)")
 
 
 if __name__ == "__main__":

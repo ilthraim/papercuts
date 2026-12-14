@@ -46,6 +46,13 @@ struct MuxContext {
     // `inserted: false`, so a consumer never mistakes an inert select for a cut
     // that was actually exercised.
     std::vector<size_t> insertedSelects;
+    // Chosen bit-shrink selects whose mux is the identity: the target is muxed at its
+    // reads (invariant 10) and no read needs a rewrite, because every read lies in the
+    // bits the cut keeps (or there is none). The muxed design then equals the cut for
+    // either select value, so the cut needs no control; the select drives nothing,
+    // like an inert one, but the cut is carried, not lost (opencores qnr's
+    // function-local `tmp`, read only as tmp[23:20]).
+    std::vector<size_t> identitySelects;
     // The selects to emit a control for; nullopt means every one. Like a disabled
     // family, the rest stay reserved and inert (invariant 8), so a caller can mux
     // exactly a chosen cut set -- the source then holds no mux for any other cut.
@@ -202,7 +209,9 @@ std::shared_ptr<SyntaxTree> insertMuxes(
     const std::unordered_map<size_t, int>& amounts = {},
     // The cutter's constPriority, which the muxes must reproduce: with it on, a
     // force-const select gates the binop and case selects the cutter would drop.
-    bool constPriority = true);
+    bool constPriority = true,
+    // When non-null, receives the sorted identity selects (MuxContext::identitySelects).
+    std::vector<size_t>* identityOut = nullptr);
 
 std::shared_ptr<SyntaxTree> renameModule(const std::shared_ptr<SyntaxTree> tree, std::string newName);
 

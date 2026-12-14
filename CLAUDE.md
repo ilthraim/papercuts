@@ -160,6 +160,11 @@ final check, on the kept set:
 - Errors, never fallbacks: step 0 or the pin-0 check not proven, a pin-0 scan
   find, "error"/"unmapped", or a proof leaning on a pairing it should not (a
   shared select left unmapped, an imp reset_x no base run explains).
+- A kept cut with no select: an identity one (mux invariant 10) is kept free
+  without a select (`"identity": true` in `kept`, `"select": null`); any other
+  (the muxer cannot vary it: an unpacked array read whole, say) is dropped
+  before the closure starts and listed under `unmuxable` (user decision
+  2026-12-13; making those muxable is open).
 - `consolidated_sources/` stays the full kept set; the result is only in
   `outputs/subset_closure.json` (pinned/kept/dropped with module, index, type,
   line, select), plus a closure column in `papercuts.log`.
@@ -366,7 +371,14 @@ one, with the selects in it) for bare and element reads, the dropped bits behind
 their select for a constant packed select. Writes are left alone. A target with
 any read that cannot be written that way stays inert: a whole-array read, a
 variable packed select, `+=`/`++`, a read in a blocking LHS, a name declared
-twice. A loop variable (read in a `for` header or a while/repeat/do-while
+twice. A target whose reads all need no rewrite (every read lies in the kept
+bits, or there is none) is an IDENTITY select, not inert: the muxed design is
+the cut whatever the select, so the cut is carried without a control
+(`MuxContext::identitySelects`, `insert_muxes_report(identity=True)`, manifest
+`"identity": true` with `inserted: false`). Until 2026-12-13 it was inert, and
+the in-situ closure on opencores qnr died on a kept one (a function-local
+`reg [24:0] tmp` read only as `tmp[23:20]`; the same in elaborated mode).
+A loop variable (read in a `for` header or a while/repeat/do-while
 condition) is not a bit-shrink target at all (BitShrinkCollector::loopVars, both
 modes): unrolled, it is no hardware, and muxed its iteration count would depend on
 a select, which Jasper cannot unroll (VERI-2568 on ahb_arbiter). A muxed read in
