@@ -182,8 +182,11 @@ final check, on the kept set:
   takes the top's port widths from Yosys at default parameters
   (`top_ports_yosys`). One child definition holds the cuts of every instance, so
   the structural filter can find more candidates than elaborated (a cut in a
-  reset branch and one in its else branch, test_subset_closure.py). In situ is not
-  yet validated with Jasper.
+  reset branch and one in its else branch, test_subset_closure.py). In situ was
+  validated with Jasper on 2026-12-14 (rewriting repo, `runs/subset_closure/insitu`).
+  On 8 designs with proven cuts, every closure was certified (1 unmuxable drop, in
+  qnr). Random kept subsets were written as cutter text and checked whole against
+  `orig/`: 80/80 proved. Each negative control gave a cex.
 - Tests: `test_subset_closure.py` (no Jasper: fake checker, structural toy);
   `test_subset_closure_jasper.py` runs only with `PAPERCUTS_JASPER_TESTS=1`.
   Validated against the research prototype on 7 designs (rewriting repo,
