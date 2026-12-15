@@ -759,7 +759,11 @@ private:
 
 public:
     void handle(const DeclaratorSyntax&);
-    std::vector<const DeclaratorSyntax*> getFoundNodes(const std::shared_ptr<SyntaxTree>);
+    // Only signals with a read (an identifier the cut would substitute): forcing a
+    // signal nothing reads changes no text, so it is no cut. `ports` must be what
+    // the cutter and the muxer both get (it decides which connections are writes).
+    std::vector<const DeclaratorSyntax*> getFoundNodes(const std::shared_ptr<SyntaxTree>,
+                                                       const PortDirections* ports);
 };
 
 // MARK: Papercutter

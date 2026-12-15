@@ -1897,11 +1897,12 @@ std::vector<ConstForceMuxer::Form> ConstForceMuxer::classify(const std::shared_p
     // block sees the new value; the companion would not) or a block/function-local
     // one cannot have: those are muxed at each read instead, which is exactly the
     // cut -- the cutter substitutes the literal at every read of the name. Inert: a
-    // name declared twice (the cutter keys forcing by name), no read at all (the cut
-    // changes nothing). LoopControl: a read in a loop's header or condition, where a
+    // name declared twice (the cutter keys forcing by name). A signal with no read is
+    // not collected at all (ConstForceCollector::getFoundNodes). LoopControl: a read
+    // in a loop's header or condition, where a
     // mux in either form would make the iteration count depend on a select (Jasper
     // cannot unroll it); choosing such a cut is an error (checkChosen).
-    auto found = ConstForceCollector().getFoundNodes(tree);
+    auto found = ConstForceCollector().getFoundNodes(tree, ports);
     auto blocking = blockingProceduralTargets(tree);  // see BlockingWriteCollector
     std::unordered_map<std::string, size_t> declared, reads;
     std::unordered_set<std::string> loopRead;
@@ -1951,7 +1952,7 @@ void ConstForceMuxer::initialize(const std::shared_ptr<SyntaxTree> tree, size_t 
     muxedNames.clear();
     readSiteSels.clear();
 
-    auto found = ConstForceCollector().getFoundNodes(tree);
+    auto found = ConstForceCollector().getFoundNodes(tree, ports);
     declCount = found.size();
     auto forms = classify(tree, ports);
     for (size_t i = 0; i < found.size(); ++i) {
@@ -1986,7 +1987,7 @@ std::unordered_map<std::string, std::vector<size_t>> ConstForceMuxer::plannedSel
     // The same choice initialize() makes, keyed by name (what the cutter's
     // readsForcedSignal matches on).
     std::unordered_map<std::string, std::vector<size_t>> out;
-    auto found = ConstForceCollector().getFoundNodes(tree);
+    auto found = ConstForceCollector().getFoundNodes(tree, ports);
     auto forms = classify(tree, ports);
     for (size_t i = 0; i < found.size(); ++i) {
         checkChosen(forms[i], *found[i], baseSel + 2 * i, context);
@@ -2127,11 +2128,24 @@ void ConstForceCollector::handle(const DeclaratorSyntax& node) {
 }
 
 std::vector<const DeclaratorSyntax*> ConstForceCollector::getFoundNodes(
-    const std::shared_ptr<SyntaxTree> tree) {
+    const std::shared_ptr<SyntaxTree> tree, const PortDirections* ports) {
     ConstantContexts cc(tree->root());
     constants = &cc;
     tree->root().visit(*this);
     constants = nullptr;
+    // A signal no identifier reads is no cut: the cutter substitutes the literal at
+    // reads only (Papercutter::handle(IdentifierNameSyntax), the same test as here),
+    // so forcing it leaves the text as it was, and FV spent a check on each polarity
+    // whose select the muxer left inert or wired to a companion nothing reads. In the
+    // freeze designs: 77 signals elaborated (wires only driven by a child's output,
+    // `reg [0:0] x` read only as `x[0:0]`, which the cutter does not substitute) and
+    // 1,351 in situ (also non-ANSI `output x; reg x;` and never-read registers).
+    std::unordered_set<std::string> read;
+    walkSyntax(tree->root(), [&](const SyntaxNode& n) {
+        if (n.kind == SyntaxKind::IdentifierName && !isAssignmentWriteTarget(n, ports))
+            read.insert(std::string(n.as<IdentifierNameSyntax>().identifier.valueText()));
+    });
+    std::erase_if(foundNodes, [&](const DeclaratorSyntax* d) { return !read.contains(std::string(d->name.valueText())); });
     return this->foundNodes;
 }
 
@@ -2896,7 +2910,7 @@ Papercutter::Papercutter(const std::shared_ptr<SyntaxTree> tree, bool shrinkWith
     BRCount = binopNodes.size();
 
     ConstForceCollector CFC;
-    constForceNodes = CFC.getFoundNodes(tree);
+    constForceNodes = CFC.getFoundNodes(tree, &this->portDirections); // the parameter was moved from
     cutCount += constForceNodes.size() * 2; // force-0 and force-1 per signal
     CFRCount = constForceNodes.size() * 2;
 }

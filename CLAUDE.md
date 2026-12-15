@@ -392,8 +392,16 @@ test_mux_readsite.py proves the muxed design equals the narrow cut, by yosys.
 Force-const works the same way (ConstForceMuxer::classify): a blocking-written or
 block-local signal gets no companion; each read of the name becomes
 `(s1 ? 1'b1 : (s0 ? 1'b0 : x))`, which is the cut exactly (the cutter substitutes
-the literal at every read of the name). Inert: a name declared twice, or never
-read. A CHOSEN force-const cut on a signal a loop header or condition reads is an
+the literal at every read of the name). Inert: a name declared twice. A signal
+nothing reads is not a cut at all (`ConstForceCollector`, shared by cutter and
+muxer): forcing it changes no text. Until 2026-12-14 those were enumerated, so FV
+checked and "proved" each polarity while the muxer left the select inert or wired
+it to a companion nothing reads, yet marked `inserted` (freeze designs: 154 cuts
+elaborated, 2,702 in situ, e.g. non-ANSI `output x; reg x;` read only by the
+parent, wires only driven by a child's output, dead registers). A read as `x[0:0]`
+or `x[0]` does not count: the cutter substitutes bare-name reads only, so forcing
+such a signal is a no-op too (open: substitute select reads). test_force_const_noread.py.
+A CHOSEN force-const cut on a signal a loop header or condition reads is an
 std::invalid_argument (with no allow-list every cut is chosen), in either form: the
 mux would make the iteration count depend on a select. test_mux_force_readsite.py.
 
