@@ -2135,8 +2135,8 @@ std::vector<const DeclaratorSyntax*> ConstForceCollector::getFoundNodes(
     constants = nullptr;
     // A signal no identifier reads is no cut: the cutter substitutes the literal at
     // reads only (Papercutter::handle(IdentifierNameSyntax), the same test as here),
-    // so forcing it leaves the text as it was, and FV spent a check on each polarity
-    // whose select the muxer left inert or wired to a companion nothing reads. In the
+    // so forcing it leaves the text as it was: FV counted it as a no-op (never checked),
+    // while -m gave it a select left inert or wired to a companion nothing reads. In the
     // freeze designs: 77 signals elaborated (wires only driven by a child's output,
     // `reg [0:0] x` read only as `x[0:0]`, which the cutter does not substitute) and
     // 1,351 in situ (also non-ANSI `output x; reg x;` and never-read registers).

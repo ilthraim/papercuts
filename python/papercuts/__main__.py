@@ -1107,7 +1107,12 @@ async def main():
                         conc_texts[fn[:-3]] = f.read()
         except OSError as e:
             parser.error(f"--subset-closure-from {src}: {e}")
-        resume = {"dir": src, "kept": [(m, int(i), int(a)) for m, i, a in fc["kept"]], "concrete": conc_texts}
+        kept_triples = [(m, int(i), int(a)) for m, i, a in fc["kept"]]
+        try:
+            described = resume_cut_descriptions(src, fc, {(m, i) for m, i, _ in kept_triples})
+        except ValueError as e:
+            parser.error(f"--subset-closure-from {src}: {e}")
+        resume = {"dir": src, "kept": kept_triples, "described": described, "concrete": conc_texts}
 
     if os.path.exists(output_dir):
         # A blocking shutil.rmtree here can cost minutes on NFS: a previous run
@@ -1665,7 +1670,14 @@ async def main():
                         output_dir=output_dir, top_name=top_name, backend=backend, results_path=results_path,
                         tracker=tracker)
     if resume is not None:
-        # --subset-closure-from: no cut is checked again; the closure runs on that run's kept set.
+        # --subset-closure-from: no cut is checked again; the closure runs on that run's kept set. Identical design
+        # text does not mean identical numbering (a papercuts change can add or drop cuts), so every kept index
+        # must still name the cut (type, line) that run checked.
+        bad = resume_numbering_errors(resume["described"], modules)
+        if bad:
+            raise SystemExit(f"--subset-closure-from {resume['dir']}: {len(bad)} kept cut(s) are numbered differently "
+                             f"by this papercuts version ({'; '.join(bad[:10])}); rerun the cuts with this version, "
+                             "or close with the version that made that run")
         await subset_closure_phase(args, kept={(m, i): a for m, i, a in resume["kept"]},
                                    semaphore=asyncio.Semaphore(args.max_jobs), source=resume["dir"],
                                    **closure_args)
@@ -1872,6 +1884,8 @@ async def main():
         json.dump({
             "proven": len(cuts_on), "first_verdict": final.first_verdict, "kept_count": len(final.kept),
             "kept": [[m, i, cuts_on[(m, i)]] for m, i in final.kept],
+            # what each kept index named, so --subset-closure-from can tell a renumbering from the same cut
+            "kept_cuts": [desc(k) for k in final.kept],
             "dropped": [{**desc(k), "reason": why} for k, why in final.dropped],
             "conflicts": [[desc(k) for k in c] for c in final.conflicts],
             "added_back": final.added_back, "proof": final.proof, "checks": final.checks,
@@ -1894,6 +1908,42 @@ async def main():
 
 
 # MARK: subset closure
+def resume_cut_descriptions(src: str, final_check: dict, kept: set) -> dict:
+    """(type, line) of each kept cut of an earlier run in `src`, as that run numbered them: from final_check.json's
+    "kept_cuts" (written since 2026-12-16), else from its papercuts.results.jsonl rows of phase "cuts". A kept cut
+    with no record, or records that disagree, is a ValueError."""
+    if "kept_cuts" in final_check:
+        out = {(c["module"], int(c["idx"])): (c["type"], int(c["line"])) for c in final_check["kept_cuts"]}
+    else:
+        out, path = {}, os.path.join(src, "papercuts.results.jsonl")
+        try:
+            with open(path) as f:
+                rows = [json.loads(l) for l in f if l.strip()]
+        except OSError as e:
+            raise ValueError(f"no kept_cuts in final_check.json and no results to number its cuts by ({e})")
+        for r in rows:
+            k = (r.get("module"), r.get("idx"))
+            if r.get("phase") != "cuts" or k not in kept:
+                continue
+            d = (r["type"], int(r["line"]))
+            if out.setdefault(k, d) != d:
+                raise ValueError(f"{path}: cut {k[0]}#{k[1]} recorded as both {out[k]} and {d}")
+    missing = sorted(kept - set(out))
+    if missing:
+        raise ValueError(f"no type/line recorded for kept cut(s) {', '.join(f'{m}#{i}' for m, i in missing[:10])}")
+    return {k: out[k] for k in kept}
+
+
+def resume_numbering_errors(described: dict, modules) -> list[str]:
+    """Kept cuts of an earlier run ({(module, idx): (type, line)}) whose index names another cut, or none, in this
+    run's `modules` (their cut_infos)."""
+    now = {(m.name, i): (m.cut_infos[i][0], int(m.cut_infos[i][1]))
+           for m in modules if not m.excluded for i in range(len(m.cut_infos))}
+    return [f"{m}#{i}: was {t} line {ln}, now " + (f"{now[(m, i)][0]} line {now[(m, i)][1]}" if (m, i) in now
+                                                   else "no such cut")
+            for (m, i), (t, ln) in sorted(described.items()) if now.get((m, i)) != (t, ln)]
+
+
 async def subset_closure_phase(args, *, kept: dict, modules, conc_trees, only_families, symbolic_ranges,
                                port_directions, ctree_dir, output_dir, top_name, backend, results_path, tracker,
                                semaphore, source: str) -> dict:

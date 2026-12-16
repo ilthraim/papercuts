@@ -170,7 +170,13 @@ final check, on the kept set:
   line, select), plus a closure column in `papercuts.log`.
 - `--subset-closure-from DIR` reruns only the closure on an earlier run's
   `final_check.json`, with that run's arguments: the elaborated design must be
-  identical (the gate is carried over), and DIR must not be `./outputs`.
+  identical (the gate is carried over), and DIR must not be `./outputs`. Every
+  kept index must also name the same cut (type, line) as in that run
+  (`final_check.json` "kept_cuts", written since 2026-12-16, else that run's
+  `papercuts.results.jsonl`): a papercuts change can renumber cuts on identical
+  text (302e982 did, for force-const), and the closure would then certify cuts that
+  run never checked. A mismatch or a missing record is an error, not a remap.
+  test_resume_numbering.py.
 - Needs `-e`, `--method fv`, the jg backend, `--clock`, `--reset` as a signal
   or its negation, and yosys with the slang plugin.
 - In situ (`--in-situ`) the golden side is the original split into `orig/`, step 0
@@ -394,9 +400,10 @@ block-local signal gets no companion; each read of the name becomes
 `(s1 ? 1'b1 : (s0 ? 1'b0 : x))`, which is the cut exactly (the cutter substitutes
 the literal at every read of the name). Inert: a name declared twice. A signal
 nothing reads is not a cut at all (`ConstForceCollector`, shared by cutter and
-muxer): forcing it changes no text. Until 2026-12-14 those were enumerated, so FV
-checked and "proved" each polarity while the muxer left the select inert or wired
-it to a companion nothing reads, yet marked `inserted` (freeze designs: 154 cuts
+muxer): forcing it changes no text. Until 2026-12-14 those were enumerated: FV
+counted them as no-ops (byte-identical to the baseline, never sent to Jasper) while
+the muxer left the select inert or wired it to a companion nothing reads, yet marked
+`inserted`, so -m and FV disagreed on the cut list (freeze designs: 154 cuts
 elaborated, 2,702 in situ, e.g. non-ANSI `output x; reg x;` read only by the
 parent, wires only driven by a child's output, dead registers). A read as `x[0:0]`
 or `x[0]` does not count: the cutter substitutes bare-name reads only, so forcing

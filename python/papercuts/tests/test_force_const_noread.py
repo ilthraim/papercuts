@@ -1,9 +1,9 @@
 """A force-const cut on a signal nothing reads is no cut, so it is not enumerated.
 
 The cutter substitutes the literal at reads only, so forcing a signal with no read
-leaves the text as it was. Such cuts were still enumerated (FV checked each
-polarity and "proved" it) while the muxer left their selects inert, so -m and FV
-disagreed on which cuts exist (or wired them to a companion nothing reads). In the
+leaves the text as it was. Such cuts were still enumerated (FV counted each as a
+no-op and never checked it) while the muxer left their selects inert or wired them
+to a companion nothing reads, so -m and FV disagreed on which cuts exist. In the
 freeze designs: 77 signals elaborated, 1,351 in situ (non-ANSI `output x; reg x;`
 that only the parent reads, wires only driven by a child's output, dead registers).
 
