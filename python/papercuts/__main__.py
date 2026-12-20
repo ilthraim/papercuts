@@ -1117,7 +1117,7 @@ async def main():
             conc_texts = {}
             for fn in sorted(os.listdir(conc_dir)):
                 if fn.endswith(".sv"):
-                    with open(os.path.join(conc_dir, fn)) as f:
+                    with open(os.path.join(conc_dir, fn), newline="") as f:  # keep CRLF: compared to print_tree
                         conc_texts[fn[:-3]] = f.read()
         except OSError as e:
             parser.error(f"--subset-closure-from {src}: {e}")
