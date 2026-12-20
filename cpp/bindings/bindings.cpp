@@ -47,11 +47,11 @@ NB_MODULE(pypercuts, m) {
            const std::unordered_map<std::string, std::vector<std::pair<int, int>>>& symbolicRanges,
            bool shrinkWithIntermediate, const papercuts::PortDirections& portDirections,
            const std::optional<std::vector<size_t>>& allow, const std::unordered_map<size_t, int>& amounts,
-           bool constPriority) {
+           bool constPriority, const papercuts::ConstIndices& constIndices) {
             return standalone(papercuts::insertMuxes(tree, bitMux, ternaryMux, ifMux, caseMux, binopMux,
                                                      constForceMux, binopsInConditionsOnly, symbolicRanges,
                                                      shrinkWithIntermediate, nullptr, portDirections, allow, amounts,
-                                                     constPriority));
+                                                     constPriority, nullptr, constIndices));
         },
         nb::arg("tree"),
         nb::arg("bitMux") = false,
@@ -67,6 +67,7 @@ NB_MODULE(pypercuts, m) {
         nb::arg("allow") = nb::none(),
         nb::arg("amounts") = std::unordered_map<size_t, int>{},
         nb::arg("constPriority") = true,
+        nb::arg("constIndices") = papercuts::ConstIndices{},
         "Insert muxes into a SyntaxTree. `symbolicRanges` must be the same map the "
         "Papercutter for this module was given, or the bit-shrink band's width differs "
         "between enumeration and insertion and every later select shifts off its cut index. "
@@ -80,12 +81,12 @@ NB_MODULE(pypercuts, m) {
            const std::unordered_map<std::string, std::vector<std::pair<int, int>>>& symbolicRanges,
            bool shrinkWithIntermediate, const papercuts::PortDirections& portDirections,
            const std::optional<std::vector<size_t>>& allow, const std::unordered_map<size_t, int>& amounts,
-           bool constPriority, bool identity) {
+           bool constPriority, bool identity, const papercuts::ConstIndices& constIndices) {
             std::vector<size_t> inserted, ident;
             auto tr = papercuts::insertMuxes(tree, bitMux, ternaryMux, ifMux, caseMux, binopMux,
                                              constForceMux, binopsInConditionsOnly, symbolicRanges,
                                              shrinkWithIntermediate, &inserted, portDirections, allow,
-                                             amounts, constPriority, &ident);
+                                             amounts, constPriority, &ident, constIndices);
             if (identity)
                 return nb::make_tuple(standalone(tr), inserted, ident);
             return nb::make_tuple(standalone(tr), inserted);
@@ -105,6 +106,7 @@ NB_MODULE(pypercuts, m) {
         nb::arg("amounts") = std::unordered_map<size_t, int>{},
         nb::arg("constPriority") = true,
         nb::arg("identity") = false,
+        nb::arg("constIndices") = papercuts::ConstIndices{},
         "insert_muxes, plus the sorted select numbers a control was actually emitted for. "
         "Every index below the port count is reserved; the ones missing here drive nothing. "
         "With identity=True, also the sorted identity selects: chosen bit-shrinks muxed at their "
@@ -164,13 +166,14 @@ NB_MODULE(pypercuts, m) {
     nb::class_<papercuts::Papercutter>(m, "Papercutter")
         .def(nb::init<const std::shared_ptr<slang::syntax::SyntaxTree>, bool, bool,
                       std::unordered_map<std::string, std::vector<std::pair<int, int>>>,
-                      papercuts::PortDirections>(),
+                      papercuts::PortDirections, papercuts::ConstIndices>(),
              nb::arg("tree"),
              nb::arg("shrink_with_intermediate") = false,
              nb::arg("binops_in_conditions_only") = false,
              nb::arg("symbolic_ranges") =
                  std::unordered_map<std::string, std::vector<std::pair<int, int>>>{},
-             nb::arg("port_directions") = papercuts::PortDirections{})
+             nb::arg("port_directions") = papercuts::PortDirections{},
+             nb::arg("const_indices") = papercuts::ConstIndices{})
         .def("cut_all", [](papercuts::Papercutter& p) { return standalone(p.cutAll()); })
         .def("cut_index",
              [](papercuts::Papercutter& p, std::vector<size_t> indices, std::unordered_map<size_t, int> amounts) {

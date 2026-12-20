@@ -467,7 +467,8 @@ std::shared_ptr<SyntaxTree> insertMuxes(const std::shared_ptr<SyntaxTree> tree, 
                                         const PortDirections& portDirections,
                                         const std::optional<std::vector<size_t>>& allow,
                                         const std::unordered_map<size_t, int>& amounts,
-                                        bool constPriority, std::vector<size_t>* identityOut) {
+                                        bool constPriority, std::vector<size_t>* identityOut,
+                                        const ConstIndices& constIndices) {
     std::shared_ptr<SyntaxTree> newTree = tree;
     std::vector<std::shared_ptr<SyntaxTree>> keepAlive;
 
@@ -477,7 +478,8 @@ std::shared_ptr<SyntaxTree> insertMuxes(const std::shared_ptr<SyntaxTree> tree, 
     // is what broke: the cutter counts a parameterized bit-shrink as a cut and
     // clears the symbolic ranges under --shrink-with-intermediate, and a muxer
     // that reached either conclusion on its own shifted every later band.
-    Papercutter cutter(tree, shrinkWithIntermediate, binopsInConditionsOnly, symbolicRanges, portDirections);
+    Papercutter cutter(tree, shrinkWithIntermediate, binopsInConditionsOnly, symbolicRanges, portDirections,
+                       constIndices);
     auto bands = cutter.cutBands();  // ternary, if, bitshrink, case, binop, force-const
 
     // A family whose muxer is disabled -- or a target it cannot build -- still
@@ -499,6 +501,7 @@ std::shared_ptr<SyntaxTree> insertMuxes(const std::shared_ptr<SyntaxTree> tree, 
             : symbolicRanges;
 
     MuxContext context;
+    context.constIndices = constIndices;
     context.muxCount = static_cast<int>(baseConstForce + bands[5]);
     if (static_cast<size_t>(context.muxCount) != cutter.getCutCount()) {
         throw std::logic_error("insertMuxes: reserved " + std::to_string(context.muxCount) +
@@ -1070,12 +1073,34 @@ std::optional<std::pair<int, int>> literalRangeOf(const VariableDimensionSyntax&
                           tokenToInt(sel->right->as<LiteralExpressionSyntax>().literal));
 }
 
-// Value of a plain decimal literal index expression (`3`), else nullopt.
-std::optional<int> literalIndexOf(const ExpressionSyntax* expr) {
-    auto* lit = expr ? expr->as_if<LiteralExpressionSyntax>() : nullptr;
-    if (!lit || lit->kind != SyntaxKind::IntegerLiteralExpression)
+// The tokens of `n` with no trivia: the ConstIndices key (chipper removes every
+// space from the same text; a comment inside the expression makes the two differ,
+// which only loses the entry).
+void tokenTextNoTrivia(const SyntaxNode& n, std::string& out) {
+    for (size_t i = 0; i < n.getChildCount(); ++i) {
+        if (auto* ch = n.childNode(i))
+            tokenTextNoTrivia(*ch, out);
+        else if (auto t = n.childToken(i))
+            out += t.rawText();
+    }
+}
+
+// Value of a constant index expression: a plain decimal literal (`3`), or one
+// `constIndices` knows (`32'd58`, `W-1`; see ConstIndices). Else nullopt.
+std::optional<int> literalIndexOf(const ExpressionSyntax* expr, const ConstIndices* constIndices) {
+    if (!expr)
         return std::nullopt;
-    return tokenToInt(lit->literal);
+    auto* lit = expr->as_if<LiteralExpressionSyntax>();
+    if (lit && lit->kind == SyntaxKind::IntegerLiteralExpression)
+        return tokenToInt(lit->literal);
+    if (!constIndices || constIndices->empty())
+        return std::nullopt;
+    std::string key;
+    tokenTextNoTrivia(*expr, key);
+    auto it = constIndices->find(key);
+    if (it == constIndices->end())
+        return std::nullopt;
+    return it->second;
 }
 } // namespace
 
@@ -1412,10 +1437,10 @@ void BitMuxer::planReadSites(const std::shared_ptr<SyntaxTree>& tree,
             auto* sel = sn.selectors[k]->selector;
             std::optional<int> a, b;
             if (auto* bit = sel ? sel->as_if<BitSelectSyntax>() : nullptr)
-                a = b = literalIndexOf(bit->expr);
+                a = b = literalIndexOf(bit->expr, &context.constIndices);
             else if (sel && sel->kind == SyntaxKind::SimpleRangeSelect) {
-                a = literalIndexOf(sel->as<RangeSelectSyntax>().left);
-                b = literalIndexOf(sel->as<RangeSelectSyntax>().right);
+                a = literalIndexOf(sel->as<RangeSelectSyntax>().left, &context.constIndices);
+                b = literalIndexOf(sel->as<RangeSelectSyntax>().right, &context.constIndices);
             }
             if (!a || !b || (k + 1 < sn.selectors.size() && *a != *b)) {
                 site.ok = false;  // a variable or indexed select, or a range before the last
@@ -2874,9 +2899,10 @@ std::vector<std::pair<const BinaryExpressionSyntax*, bool>> BinopCollector::getF
 Papercutter::Papercutter(const std::shared_ptr<SyntaxTree> tree, bool shrinkWithIntermediate,
                          bool binopsInConditionsOnly,
                          std::unordered_map<std::string, std::vector<std::pair<int, int>>> symbolicRanges,
-                         PortDirections portDirections)
+                         PortDirections portDirections, ConstIndices constIndices)
     : tree(tree), shrinkWithIntermediate(shrinkWithIntermediate),
-      binopsInConditionsOnly(binopsInConditionsOnly), portDirections(std::move(portDirections)) {
+      binopsInConditionsOnly(binopsInConditionsOnly), constIndices(std::move(constIndices)),
+      portDirections(std::move(portDirections)) {
 
     // Both strategies handle signed decls, nets and multi-packed-dim vectors.
     // Parameterized ranges remain narrow-only: the intermediate wire has to name
@@ -3766,12 +3792,12 @@ void Papercutter::handle(const IdentifierSelectNameSyntax& node) {
                     bool constant = false;
                     int hi = 0;
                     if (auto* bit = sel ? sel->as_if<BitSelectSyntax>() : nullptr) {
-                        auto i = literalIndexOf(bit->expr);
+                        auto i = literalIndexOf(bit->expr, &constIndices);
                         constant = i.has_value();
                         hi = i.value_or(0);
                     } else if (sel && sel->kind == SyntaxKind::SimpleRangeSelect) {
                         auto& r = sel->as<RangeSelectSyntax>();
-                        auto a = literalIndexOf(r.left), b = literalIndexOf(r.right);
+                        auto a = literalIndexOf(r.left, &constIndices), b = literalIndexOf(r.right, &constIndices);
                         constant = a && b;
                         hi = constant ? std::max(*a, *b) : 0;
                     }
@@ -3927,13 +3953,13 @@ void Papercutter::rewriteNarrowedSelect(const IdentifierSelectNameSyntax& node, 
         int hi, lo;
         bool descending = true;
         if (auto* bit = selector->as_if<BitSelectSyntax>()) {
-            auto i = literalIndexOf(bit->expr);
+            auto i = literalIndexOf(bit->expr, &constIndices);
             if (!i)
                 return;
             hi = lo = *i;
         } else if (selector->kind == SyntaxKind::SimpleRangeSelect) {
             auto& rsel = selector->as<RangeSelectSyntax>();
-            auto a = literalIndexOf(rsel.left), b = literalIndexOf(rsel.right);
+            auto a = literalIndexOf(rsel.left, &constIndices), b = literalIndexOf(rsel.right, &constIndices);
             if (!a || !b)
                 return;
             hi = std::max(*a, *b);
@@ -3966,7 +3992,7 @@ void Papercutter::rewriteNarrowedSelect(const IdentifierSelectNameSyntax& node, 
     auto* last = sels.back()->selector;
     if (last && last->kind == SyntaxKind::SimpleRangeSelect) {
         auto& rsel = last->as<RangeSelectSyntax>();
-        auto a = literalIndexOf(rsel.left), b = literalIndexOf(rsel.right);
+        auto a = literalIndexOf(rsel.left, &constIndices), b = literalIndexOf(rsel.right, &constIndices);
         if (!a || !b)
             return;
         selWidth = std::abs(*a - *b) + 1;

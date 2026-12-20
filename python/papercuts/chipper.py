@@ -118,6 +118,106 @@ def definition_signal_ranges(comp: Compilation) -> dict[str, dict[str, list[tupl
     return ranges
 
 
+def definition_const_indices(comp: Compilation) -> dict[str, dict[str, int]]:
+    """Map each module definition to ``{index text: value}`` for the select indices
+    the compilation knows: the expression's text with every space removed
+    (``in0_WIDTH-1``, ``32'd58``, ``2*(1+8+7)-1``) -> its value.
+
+    Feeds ``Papercutter(const_indices=...)`` and ``insert_muxes(constIndices=...)``
+    (the same map to both; see ConstIndices in papercuts.h). A narrowed signal's
+    constant selects are rewritten into its kept bits; without the value, a select
+    that is not a plain decimal literal stayed as written and named bits the cut
+    dropped, which the formal tool rejects as out of range.
+
+    The value is slang's, so SystemVerilog's own width and sign rules decide it
+    (``4'd8 + 4'd8`` is 0). An entry exists only when EVERY elaborated occurrence of
+    that text in the definition -- every instance, every generate iteration, every
+    place it is written -- has one and the same known value, non-negative and
+    within int range; the cutter then uses it at every occurrence of the text. Text
+    with two values (a parameter that differs between instances, a genvar) or an
+    unknown, x/z or negative one is left out, so its selects stay variable, as
+    before. slang folds nothing in a branch that is dead for the instance
+    (`if (W == 1) ... x[W2]`); such an occurrence is evaluated explicitly when it
+    reads parameters only, and otherwise counts as unknown. Uninstantiated generate blocks are not visited (their expressions are
+    not evaluated), and neither is a definition nothing instantiates.
+    """
+    seen: dict[str, dict[str, set]] = {}
+    bad = object()  # an occurrence with no usable value
+
+    def params_only(expr) -> bool:
+        """Every name `expr` reads is a parameter (its value is the instance's)."""
+        ok = [True]
+
+        def chk(n):
+            if isinstance(n, (ast.NamedValueExpression, ast.HierarchicalValueExpression)):
+                if n.symbol.kind.name != "Parameter":
+                    ok[0] = False
+                    return pyslang.ast.VisitAction.Interrupt
+            elif isinstance(n, (ast.CallExpression, ast.LValueReferenceExpression)):
+                ok[0] = False
+                return pyslang.ast.VisitAction.Interrupt
+            return None
+
+        expr.visit(chk)
+        return ok[0]
+
+    def note(defn: str, expr, body) -> None:
+        syn = expr.syntax
+        if syn is None:
+            return
+        key = "".join(str(syn).split())
+        c = expr.constant
+        if c is None and params_only(expr):
+            # slang folds no expression in a branch dead in this instance
+            # (`if (in0_WIDTH == 1) ... x[cal_WIDTH]`), so evaluate it as the
+            # elaborator's constant folder does; it reads parameters only.
+            c = ast.ASTContext(body, ast.LookupLocation.max).tryEval(expr)
+            if c is not None and c.value is None:  # an empty ConstantValue: failed
+                c = None
+        v = bad
+        if c is not None and not c.hasUnknown():
+            try:
+                n = int(c.value.toString(pyslang.LiteralBase.Decimal, False))
+            except (ValueError, AttributeError):
+                n = None
+            if n is not None and 0 <= n < 2**31:
+                v = n
+        seen.setdefault(defn, {}).setdefault(key, set()).add(v)
+
+    def instance(inst) -> None:
+        defn = inst.definition.name
+
+        def cb(x):
+            if isinstance(x, ast.InstanceSymbol):
+                # Its port connections are written in THIS definition (an output
+                # one is an assignment from the port), its body in its own.
+                for conn in x.portConnections:
+                    if conn.expression is not None:
+                        conn.expression.visit(cb)
+                instance(x)
+                return pyslang.ast.VisitAction.Skip
+            if isinstance(x, ast.GenerateBlockSymbol) and x.isUninstantiated:
+                return pyslang.ast.VisitAction.Skip
+            if isinstance(x, ast.ElementSelectExpression):
+                note(defn, x.selector, inst.body)
+            elif isinstance(x, ast.RangeSelectExpression) and x.selectionKind == ast.RangeSelectionKind.Simple:
+                note(defn, x.left, inst.body)
+                note(defn, x.right, inst.body)
+            return None
+
+        inst.body.visit(cb)
+
+    def top(x):
+        if isinstance(x, ast.InstanceSymbol):
+            instance(x)
+            return pyslang.ast.VisitAction.Skip
+        return None
+
+    comp.getRoot().visit(top)
+    return {d: {k: next(iter(vs)) for k, vs in keys.items() if len(vs) == 1 and bad not in vs}
+            for d, keys in seen.items()}
+
+
 def definition_port_directions(comp: Compilation) -> dict[str, list[tuple[str, str]]]:
     """Map each instantiated module definition to its ports in declaration order,
     each with its direction: "in", "out", "inout" or "ref".

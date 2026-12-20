@@ -458,6 +458,32 @@ Other things worth knowing:
   them). Freeze designs (elaborated): 74 of 8,586 bitshrink cuts had a gap before
   ascending ranges were fixed. `test_narrow_reads.py` proves narrow ==
   intermediate by yosys, ascending ranges included.
+- **A constant select is one the compilation knows, not only a plain literal**
+  (2026-12-19). `chipper.definition_const_indices` maps each definition's select
+  index text (spaces removed: `32'd58`, `2*(1+8+7)-1`, `in0_WIDTH-1`) to slang's
+  value, only when EVERY elaborated occurrence of that text in the definition
+  (all instances, all generate iterations, port connections included, which
+  belong to the module that writes them) has one known value; a branch dead
+  for the instance is evaluated from its parameters (slang folds nothing there).
+  `literalIndexOf` uses it in the narrow rewrite, the gap report and the read-site
+  muxer alike: `ConstIndices`, given to `Papercutter(const_indices=)` and
+  `insert_muxes(constIndices=)` -- both or neither, like the symbolic ranges.
+  Before, `ap_CS_fsm[32'd58]` (every HLS FSM select), `x[W-1]` and `x[2*7+1]` stayed
+  as written and named dropped bits: of 7,333 in-situ freeze bit-shrink cuts, 156
+  had an out-of-range select at 1 bit; 36 remain (a genvar index 16, a write in an
+  LHS or port concatenation 16, a parameter that differs between instances 4).
+  Elaborated sources keep `32'd1` too. Text with a comment inside does not match
+  its key (a miss, never a wrong value). test_const_indices.py.
+- **"oor": a bit-shrink cut whose text keeps an out-of-range select** (`oor.py`).
+  Before each bit-shrink check (and iterative probe) slang compiles the golden
+  library with the cut's text and lists the IndexOOB/RangeOOB diagnostics the
+  unchanged design does not have. The cut is still checked. Failed: verdict
+  "oor" in results.jsonl / papercuts.log, the backend's own in `fv_verdict`,
+  slang's messages in `oor`; a probe that stops an iterative shrink this way is
+  recorded as `oor_stop`. PROVEN despite them: fatal once the running checks
+  finish (the tools disagree about what the text means). Backends still return
+  only `VERDICTS`; "oor" is the pipeline's label, so nothing here reads tool
+  output. --method fv only. test_oor.py.
 - **A cut drops the MSB end, which is the LEFT bound in either direction**
   (`narrowLiteral`): `[7:0]` -> `[5:0]`, `[0:7]` -> `[2:7]`, so every kept bit
   keeps its index and the read template and constant-select rewrite apply to

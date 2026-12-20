@@ -36,6 +36,16 @@ namespace papercuts {
 // map counts every connection as a write, so such a site is left alone rather
 // than redirected wrongly.
 using PortDirections = std::unordered_map<std::string, std::vector<std::pair<std::string, std::string>>>;
+
+// A module's select indices whose value the compilation knows: the index
+// expression's text with every space removed (`in0_WIDTH-1`, `32'd58`) -> the one
+// value it has in EVERY elaborated occurrence of that text in the module, across
+// instances and generate iterations (chipper.definition_const_indices). Text with
+// two values somewhere, or none, is absent and stays a variable select. Lets a
+// narrowed signal's constant selects be rewritten when they are not plain decimal
+// literals. Handed to the cutter and the muxer alike: the narrow cut and its mux
+// must read the same bits.
+using ConstIndices = std::unordered_map<std::string, int>;
 struct MuxContext {
     int muxCount = 0;
     // Selects a muxer actually emitted a control for. Every index in [0, muxCount)
@@ -60,6 +70,8 @@ struct MuxContext {
     // Bit-shrink select -> the bits its mux drops off the high end (default 1):
     // the same per-index amounts Papercutter::cutIndex takes.
     std::unordered_map<size_t, int> amounts;
+    // See ConstIndices: the same map the module's cutter has.
+    ConstIndices constIndices;
     bool allowed(size_t sel) const { return !allow || allow->contains(sel); }
 };
 
@@ -211,7 +223,9 @@ std::shared_ptr<SyntaxTree> insertMuxes(
     // force-const select gates the binop and case selects the cutter would drop.
     bool constPriority = true,
     // When non-null, receives the sorted identity selects (MuxContext::identitySelects).
-    std::vector<size_t>* identityOut = nullptr);
+    std::vector<size_t>* identityOut = nullptr,
+    // See ConstIndices; must be what the module's Papercutter was given.
+    const ConstIndices& constIndices = {});
 
 std::shared_ptr<SyntaxTree> renameModule(const std::shared_ptr<SyntaxTree> tree, std::string newName);
 
@@ -811,6 +825,8 @@ private:
     // declarations, as passed to the constructor (`symbolicRanges`). Lets selects
     // into a narrowed `[W-1:0]` be rewritten too, not only literal ranges.
     std::unordered_map<std::string, std::vector<std::pair<int, int>>> evaluatedRanges;
+    // See ConstIndices.
+    ConstIndices constIndices;
 
     // Narrow mode: each shrunk signal's packed dimensions before and after this
     // run's narrowing (nullopt for a dimension with no known bounds). Narrowing only edits
@@ -905,10 +921,11 @@ public:
     // every dimension of a multi-packed-dim vector. Empty (the default) keeps such
     // declarations uncut.
     // `portDirections`: see PortDirections. The muxer must be given the same map.
+    // `constIndices`: see ConstIndices. The muxer must be given the same map.
     Papercutter(const std::shared_ptr<SyntaxTree> tree, bool shrinkWithIntermediate = false,
                 bool binopsInConditionsOnly = false,
                 std::unordered_map<std::string, std::vector<std::pair<int, int>>> symbolicRanges = {},
-                PortDirections portDirections = {});
+                PortDirections portDirections = {}, ConstIndices constIndices = {});
     std::vector<std::shared_ptr<SyntaxTree>> cutAll();
     // `amounts`: optional per-bitshrink-index override of the number of bits to
     // drop (default 1). Enables iterative multi-bit shrinking; other cut families

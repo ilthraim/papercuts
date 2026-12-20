@@ -1,5 +1,5 @@
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Union
 from pyslang.syntax import SyntaxNode, SyntaxRewriter, SyntaxTree, SyntaxPrinter
 from pyslang.parsing import Token
@@ -142,7 +142,15 @@ class Run:
     valid: bool = False
     output: str = ""
     #: One of VERDICTS once a check has run (ECBackend.check sets it), else None.
+    #: The pipeline relabels a failed bit-shrink cut "oor" when its text has
+    #: out-of-range selects (``oor``); the backend's own verdict is then ``fv_verdict``.
     verdict: "str | None" = None
+    #: Out-of-range selects slang finds in the cut's text that the unchanged design
+    #: does not have (papercuts.oor): the cut fails for papercuts' reason, not the
+    #: design's. Never read by a backend.
+    oor: "list[str]" = field(default_factory=list)
+    #: The backend's verdict when ``verdict`` was relabelled "oor".
+    fv_verdict: "str | None" = None
     #: For a bit-shrink cut, the number of bits actually removed from the targeted
     #: dimension. 1 for a plain single-bit shrink; higher when --iterative-bitshrink
     #: greedily removes several bits. Meaningless (stays 1) for non-bitshrink cuts.

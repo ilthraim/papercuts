@@ -29,6 +29,7 @@ from papercuts.elaborator import (
     make_parse_env,
 )
 from papercuts.manifest import build_manifest, check_manifest, write_manifest
+from papercuts.oor import OorCheck
 from papercuts.pypercuts import (
     Papercutter,
     get_instantiated_modules,
@@ -100,7 +101,8 @@ class MuxBuild:
 def build_muxed(conc_trees, targets: set[str], *, fams: set[str],
                 chosen: "dict[str, tuple[list[int], dict[int, int]]] | None",
                 symbolic_ranges: dict, port_directions: dict, binops_in_conditions_only: bool,
-                shrink_with_intermediate: bool, const_priority: bool, suffix: str, mux_dir: str) -> MuxBuild:
+                shrink_with_intermediate: bool, const_priority: bool, suffix: str, mux_dir: str,
+                const_indices: dict) -> MuxBuild:
     """Mux the `targets` modules of `conc_trees`, wire the selects up the
     hierarchy, rename the muxed copies, and write them to `mux_dir`.
 
@@ -138,6 +140,8 @@ def build_muxed(conc_trees, targets: set[str], *, fams: set[str],
             # The cutter's const priority (pc.const_priority), which the muxes
             # reproduce: a force select gates the binop/case cuts it drops.
             constPriority=const_priority,
+            # The same known select indices as the module's Papercutter.
+            constIndices=const_indices.get(name, {}),
             identity=True,
         )
         muxed[name] = rewrite
@@ -669,6 +673,16 @@ def _joint_run(texts: list[str], consolidated_dir: str, ctree_dir: str, top_name
     golden = Design(top_name, ctree_dir)
     return Run(golden=golden, candidate=golden.override(top_name, joint_path), work_dir=joint_dir, index=-1,
                rewrite_path=joint_path)
+
+
+def _oor_proven(mname, run, ctype, line, amount, oor) -> str:
+    """A cut slang finds out-of-range selects in, which the formal tool proved anyway:
+    the two front ends disagree about what the cut's text means, so neither verdict
+    can be trusted. Fatal once the running checks have finished (raising inside a
+    check task would leave the others' formal-tool processes orphaned)."""
+    return (f"{mname} cut {run.index} ({ctype} L{line}, {amount} bit(s)) was PROVEN by the formal tool, but "
+            f"slang finds out-of-range selects in its text that the unchanged design does not have:\n    "
+            + "\n    ".join(oor) + f"\n  ({run.rewrite_path})")
 
 
 def _failed_as(verdict) -> str:
@@ -1293,13 +1307,21 @@ async def main():
     # Which instance connections are WRITES: a signal connected to a child's output
     # port is driven there, and neither a cut nor a mux may treat it as a read.
     # The same map goes to the cutter and the muxer, like the symbolic ranges.
+    #
+    # The select indices whose value the compilation knows (`x[32'd58]`, `x[W-1]`
+    # with one W in every instance), so a narrowed signal's selects can be
+    # rewritten when they are not plain literals. Also one map for both.
     try:
-        port_directions = chipper.definition_port_directions(
-            build_compilation_from([t for t, _ in conc_trees]))
+        conc_comp = build_compilation_from([t for t, _ in conc_trees])
+        port_directions = chipper.definition_port_directions(conc_comp)
     except Exception as e:
+        conc_comp = None
         port_directions = {}
         status(f"WARNING: could not read port directions ({e}); no cut or mux will touch "
                f"a signal inside an instance's port connection.")
+    const_indices: dict[str, dict[str, int]] = {}
+    if conc_comp is not None:
+        const_indices = chipper.definition_const_indices(conc_comp)
 
     def is_excluded(module_name: str) -> bool:
         return module_name in verbatim
@@ -1472,6 +1494,7 @@ async def main():
                              {int(i): int(a) for i, a in entry.get("amounts", {}).items()})
         mux_targets = {n for _, n in conc_trees if not is_excluded(n) and is_cut_target(n)}
         mb = build_muxed(conc_trees, mux_targets, fams=fams, chosen=chosen, symbolic_ranges=symbolic_ranges,
+                         const_indices=const_indices,
                          port_directions=port_directions,
                          binops_in_conditions_only=args.binops_in_conditions_only,
                          shrink_with_intermediate=args.shrink_with_intermediate,
@@ -1533,6 +1556,7 @@ async def main():
             binops_in_conditions_only=args.binops_in_conditions_only,
             symbolic_ranges=symbolic_ranges.get(name, {}),
             port_directions=child_port_directions(ntree, port_directions),
+            const_indices=const_indices.get(name, {}),
         )
         pc.const_priority = args.const_priority
         cut_infos = list(pc.cut_info())  # (type, line) aligned 1:1 with cut indices
@@ -1667,6 +1691,7 @@ async def main():
 
     closure_args = dict(modules=modules, conc_trees=conc_trees, only_families=only_families,
                         symbolic_ranges=symbolic_ranges, port_directions=port_directions, ctree_dir=ctree_dir,
+                        const_indices=const_indices,
                         output_dir=output_dir, top_name=top_name, backend=backend, results_path=results_path,
                         tracker=tracker)
     if resume is not None:
@@ -1716,6 +1741,10 @@ async def main():
     # serializes to the baseline is a no-op: recorded and skipped, never sent to
     # FV.
     status(f"Checking equivalence ({len(all_runs)} cuts, max_jobs={args.max_jobs})...")
+    # slang's view of each bit-shrink cut's text, against the same golden library.
+    oor_check = (OorCheck(ctree_dir, top_name)
+                 if any(labels[id(r)][1].startswith("bitshrink") for r in all_runs) else None)
+    oor_proven: list[str] = []  # cuts proven despite out-of-range selects: fatal after the gather
     semaphore = asyncio.Semaphore(args.max_jobs)
     total = len(all_runs)
     done = 0
@@ -1747,10 +1776,20 @@ async def main():
             with open(run.rewrite_path, "w") as f:
                 f.write(cut_src)
 
+            # Out-of-range selects the cut's own text has (a bit-shrink select the
+            # rewrite could not reach): the cut is still checked, but a failure is
+            # papercuts' doing, reported as "oor", and a proof is an error.
+            run.oor = oor_check.check(mname, cut_src) if oor_check and ctype.startswith("bitshrink") else []
+            oor_stop = None
+
             tracker.start(id(run))
             t0 = time.time()
             try:
                 await backend.check(run)
+                if run.oor:
+                    if run.valid:
+                        oor_proven.append(_oor_proven(mname, run, ctype, line, 1, run.oor))
+                    run.fv_verdict, run.verdict, run.valid = run.verdict, "oor", False
                 # Iterative bit-shrink: once one bit is proven removable, greedily
                 # remove more from the same dimension (2, 3, ...) until a check
                 # fails, keeping the last passing width. Each probe re-verifies the
@@ -1771,11 +1810,18 @@ async def main():
                         cand = mod.pc.cut_index_text([run.index], {run.index: k})
                         with open(run.rewrite_path, "w") as f:
                             f.write(cand)
+                        probe_oor = oor_check.check(mname, cand) if oor_check else []
                         await backend.check(run)
+                        if run.valid and probe_oor:
+                            oor_proven.append(_oor_proven(mname, run, ctype, line, k, probe_oor))
+                            oor_stop = {"amount": k, "fv_verdict": run.verdict, "oor": probe_oor}
+                            break
                         if run.valid:
                             best = k
                             k += 1
                         else:
+                            if probe_oor:  # why the shrink stopped where it did
+                                oor_stop = {"amount": k, "fv_verdict": run.verdict, "oor": probe_oor}
                             break
                     # Restore the maximal proven shrink as this run's result.
                     run.shrink_amount = best
@@ -1794,14 +1840,21 @@ async def main():
                     "valid": run.valid, "verdict": getattr(run, "verdict", None),
                     "shrink_amount": run.shrink_amount,
                     "elapsed": cut_secs[(mname, run.index)],
+                    **({"fv_verdict": run.fv_verdict, "oor": run.oor} if run.oor else {}),
+                    **({"oor_stop": oor_stop} if oor_stop else {}),
                 })
             done += 1
-            verdict = "PROVEN" if run.valid else "failed"
+            verdict = "PROVEN" if run.valid else ("OOR (out-of-range select in the cut)" if run.oor else "failed")
             bits = f" -{run.shrink_amount}bit" if ctype.startswith("bitshrink") and run.valid else ""
             status(f"EC {done}/{total}  {mname} idx={run.index} {ctype} L{line}  {verdict}{bits}")
             return run
 
     await asyncio.gather(*(run_with_limit(run) for run in all_runs))
+    if oor_proven:
+        raise SystemExit(
+            f"FATAL: {len(oor_proven)} cut(s) proven by the formal tool although slang finds out-of-range selects "
+            "in their text; a cut whose text names bits its declarations no longer have means something different "
+            "to each tool, so papercuts will not report it as proven:\n  " + "\n  ".join(oor_proven))
 
     # Relocate no-ops discovered during checking out of runs so the log and stats
     # treat them as no-ops (ERR rows), not as failed checks.
@@ -1944,7 +1997,7 @@ def resume_numbering_errors(described: dict, modules) -> list[str]:
             for (m, i), (t, ln) in sorted(described.items()) if now.get((m, i)) != (t, ln)]
 
 
-async def subset_closure_phase(args, *, kept: dict, modules, conc_trees, only_families, symbolic_ranges,
+async def subset_closure_phase(args, *, kept: dict, modules, conc_trees, only_families, symbolic_ranges, const_indices,
                                port_directions, ctree_dir, output_dir, top_name, backend, results_path, tracker,
                                semaphore, source: str) -> dict:
     """Mux the kept cuts, run papercuts.subset on them, and write outputs/subset_closure.json. Returns {cut: "free" |
@@ -1971,7 +2024,7 @@ async def subset_closure_phase(args, *, kept: dict, modules, conc_trees, only_fa
     status(f"Subset closure: muxing the {len(kept)} kept cuts...")
     suffix = "_muxed"
     mb = build_muxed(conc_trees, {m.name for m in modules if not m.excluded}, fams=fams, chosen=chosen,
-                     symbolic_ranges=symbolic_ranges, port_directions=port_directions,
+                     symbolic_ranges=symbolic_ranges, port_directions=port_directions, const_indices=const_indices,
                      binops_in_conditions_only=args.binops_in_conditions_only,
                      shrink_with_intermediate=args.shrink_with_intermediate,
                      const_priority=args.const_priority, suffix=suffix, mux_dir=f"{sub_dir}/muxed_sources")
