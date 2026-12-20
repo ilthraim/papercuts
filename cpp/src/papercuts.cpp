@@ -3632,6 +3632,42 @@ void Papercutter::applyConstPriority() {
     std::erase_if(caseNodesToChange, [&](const auto& kv) { return readsForcedSignal(*kv.first->expr); });
 }
 
+// The token that follows `node` in its tree (an invalid Token at the very end).
+// Read from the tree, not the source buffer: a tree a cut already rewrote holds
+// tokens whose locations no longer say what follows them.
+static Token tokenAfter(const SyntaxNode& node) {
+    const SyntaxNode* cur = &node;
+    for (const SyntaxNode* p = cur->parent; p; cur = p, p = p->parent) {
+        size_t n = p->getChildCount(), i = 0;
+        while (i < n && p->childNode(i) != cur)
+            ++i;
+        if (i == n)
+            throw std::logic_error("tokenAfter: a node is not among its parent's children");
+        for (++i; i < n; ++i) {
+            if (auto* c = p->childNode(i)) {
+                if (auto t = c->getFirstToken())
+                    return t;
+            } else if (auto t = p->childToken(i)) {
+                return t;
+            }
+        }
+    }
+    return Token();
+}
+
+// A literal put where `node` was, as written, would run into the next token:
+// `x[3]? a : b` with x[3] read as zero gives `1'b0? a : b`, which lexes as the
+// one literal `1'b0?` (`?` is a binary digit) and does not parse. Then it is
+// parenthesized; otherwise left bare, so no other cut's text changes.
+static std::string literalInPlaceOf(const SyntaxNode& node, const std::string& lit) {
+    Token t = tokenAfter(node);
+    if (!t || !t.trivia().empty() || t.rawText().empty())
+        return lit;
+    char c = t.rawText()[0];
+    bool joins = std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '?' || c == '$' || c == '\'';
+    return joins ? "(" + lit + ")" : lit;
+}
+
 void Papercutter::handle(const IdentifierNameSyntax& node) {
     // Const-force substitutes matching reads with a 1-bit literal (the declaration
     // and its driver stay intact), in either bit-shrink mode. It once ran only in
@@ -3640,7 +3676,15 @@ void Papercutter::handle(const IdentifierNameSyntax& node) {
     if (!constForceActive.empty()) {
         auto it = constForceActive.find(std::string(node.identifier.valueText()));
         if (it != constForceActive.end() && !isAssignmentWriteTarget(node, &portDirections)) {
-            this->replace(node, makeIntLiteral(it->second ? "1'b1" : "1'b0", node.identifier.trivia()));
+            std::string lit = literalInPlaceOf(node, it->second ? "1'b1" : "1'b0");
+            if (lit.front() == '(') {
+                std::string trivia;
+                for (const auto& t : node.identifier.trivia())
+                    trivia += t.getRawText();
+                this->replace(node, parse(trivia + lit));
+            } else {
+                this->replace(node, makeIntLiteral(persistString(alloc, lit), node.identifier.trivia()));
+            }
             return;
         }
     }
@@ -3988,8 +4032,11 @@ void Papercutter::rewriteNarrowedSelect(const IdentifierSelectNameSyntax& node, 
 
     int width = selWidth * innerWidth;
     if (action == Dead) {
-        replace(node, makeIntLiteral(persistString(alloc, std::to_string(width) + "'b0"),
-                                     node.getFirstToken().trivia()));
+        std::string lit = literalInPlaceOf(node, std::to_string(width) + "'b0");
+        if (lit.front() == '(')
+            replace(node, parse(trivia + lit));
+        else
+            replace(node, makeIntLiteral(persistString(alloc, lit), node.getFirstToken().trivia()));
         return;
     }
     int keptWidth = (std::abs(clamped.first - clamped.second) + 1) * innerWidth;

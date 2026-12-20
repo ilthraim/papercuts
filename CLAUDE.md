@@ -419,6 +419,13 @@ Other things worth knowing:
   (`elseq`), so then the keyword is a raw-text `"else "` token: slang prints a
   keyword token from its kind, not its text. 7 of 102 freeze designs' in-situ muxed
   sources did not compile before (2026-12-13; `-m` never compiles its output).
+- **A substituted literal is parenthesized when the next token would run into
+  it** (`literalInPlaceOf`, for a narrowed dead read and a force-const read).
+  `t[3]? a : b` gave `1'b0? a : b`, which lexes as the one literal `1'b0?` (`?` is
+  a binary digit; `'d` fails the same way): 3 in-situ freeze bit-shrink cuts did
+  not parse (2026-12-19). The next token is found in the tree, not the source
+  buffer; a literal with whitespace (or punctuation) after it stays bare: in the
+  bit-shrink sweep no other cut changed. test_literal_runon.py.
 - **casez/casex are rejected by design**, not unimplemented. Wildcard matching
   can't be reproduced faithfully by a select. `rejectWildcardCases` reports them.
 - **A companion wire carries reads, never writes.** Bit-shrink and const-force
