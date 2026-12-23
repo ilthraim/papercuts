@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <iostream>
 #include <memory>
+#include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -3210,6 +3212,256 @@ std::vector<std::pair<size_t, size_t>> Papercutter::cutPairs() {
     return pairs;
 }
 
+namespace {
+std::string jsonString(const std::string& s) {
+    std::string out = "\"";
+    for (char c : s) {
+        if (c == '"' || c == '\\')
+            out += '\\';
+        if (static_cast<unsigned char>(c) < 0x20)
+            continue;
+        out += c;
+    }
+    return out + "\"";
+}
+
+std::string jsonList(const std::vector<size_t>& v) {
+    std::string out = "[";
+    for (size_t k = 0; k < v.size(); ++k)
+        out += (k ? "," : "") + std::to_string(v[k]);
+    return out + "]";
+}
+
+std::string jsonNames(const std::optional<std::set<std::string>>& names) {
+    if (!names)
+        return "null";
+    std::string out = "[";
+    bool first = true;
+    for (const auto& n : *names) {
+        out += (first ? "" : ",") + jsonString(n);
+        first = false;
+    }
+    return out + "]";
+}
+
+// The signals an assignment's LHS writes: the root name of each target, or
+// nullopt for a target shape not handled here.
+bool lhsRoots(const SyntaxNode& e, std::set<std::string>& out) {
+    switch (e.kind) {
+        case SyntaxKind::IdentifierName:
+            out.insert(std::string(e.as<IdentifierNameSyntax>().identifier.valueText()));
+            return true;
+        case SyntaxKind::IdentifierSelectName:
+            out.insert(std::string(e.as<IdentifierSelectNameSyntax>().identifier.valueText()));
+            return true;
+        case SyntaxKind::ElementSelectExpression:
+            return lhsRoots(*e.as<ElementSelectExpressionSyntax>().left, out);
+        case SyntaxKind::ParenthesizedExpression:
+            return lhsRoots(*e.as<ParenthesizedExpressionSyntax>().expression, out);
+        case SyntaxKind::ConcatenationExpression:
+            for (auto* x : e.as<ConcatenationExpressionSyntax>().expressions)
+                if (!lhsRoots(*x, out))
+                    return false;
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Every signal a statement (an if, a case) writes, or false when it does anything
+// besides assignments, ++/-- and control flow (a call, an event trigger, ...).
+bool statementWrites(const SyntaxNode& n, std::set<std::string>& out) {
+    if (auto* bin = n.as_if<BinaryExpressionSyntax>(); bin && SyntaxFacts::isAssignmentOperator(bin->kind))
+        return lhsRoots(*bin->left, out) && statementWrites(*bin->right, out);
+    if (n.kind == SyntaxKind::PostincrementExpression || n.kind == SyntaxKind::PostdecrementExpression)
+        return lhsRoots(*n.as<PostfixUnaryExpressionSyntax>().operand, out);
+    if (n.kind == SyntaxKind::UnaryPreincrementExpression || n.kind == SyntaxKind::UnaryPredecrementExpression)
+        return lhsRoots(*n.as<PrefixUnaryExpressionSyntax>().operand, out);
+    if (n.kind == SyntaxKind::InvocationExpression || n.kind == SyntaxKind::BlockingEventTriggerStatement ||
+        n.kind == SyntaxKind::NonblockingEventTriggerStatement || n.kind == SyntaxKind::ProceduralAssignStatement ||
+        n.kind == SyntaxKind::ProceduralForceStatement)
+        return false;
+    for (size_t i = 0; i < n.getChildCount(); ++i)
+        if (auto* ch = n.childNode(i); ch && !statementWrites(*ch, out))
+            return false;
+    return true;
+}
+
+// Identifier reads below `n`, as Papercutter::readsForcedSignal sees them.
+void readNames(const SyntaxNode& n, const PortDirections* ports, std::set<std::string>& out) {
+    if (n.kind == SyntaxKind::IdentifierName && !isAssignmentWriteTarget(n, ports))
+        out.insert(std::string(n.as<IdentifierNameSyntax>().identifier.valueText()));
+    for (size_t i = 0; i < n.getChildCount(); ++i)
+        if (auto* ch = n.childNode(i))
+            readNames(*ch, ports, out);
+}
+} // namespace
+
+std::string Papercutter::cutStructure() {
+    std::unordered_map<const SyntaxNode*, size_t> ternaryAt, ifAt;
+    for (size_t k = 0; k < ternaryNodes.size(); ++k)
+        ternaryAt[ternaryNodes[k]] = k;
+    for (size_t k = 0; k < ifNodes.size(); ++k)
+        ifAt[ifNodes[k]] = k;
+    const size_t baseIf = TRCount, baseBit = baseIf + IRCount, baseCase = baseBit + BSRCount,
+                 baseBinop = baseCase + CRCount, baseConst = baseBinop + BRCount;
+    std::unordered_map<const SyntaxNode*, std::unordered_map<size_t, size_t>> caseAt; // stmt -> item -> cut
+    for (size_t k = 0; k < caseNodes.size(); ++k)
+        caseAt[caseNodes[k].first][caseNodes[k].second] = baseCase + k;
+    std::unordered_map<const SyntaxNode*, std::vector<std::pair<size_t, bool>>> binopAt; // expr -> (cut, keepLeft)
+    for (size_t k = 0; k < binopNodes.size(); ++k)
+        binopAt[binopNodes[k].first].emplace_back(baseBinop + k, binopNodes[k].second);
+
+    // Cuts that delete `node` when applied alone, nearest enclosing site first.
+    auto deletedBy = [&](const SyntaxNode& node) {
+        std::vector<size_t> out;
+        const SyntaxNode* c = &node;
+        for (const SyntaxNode* a = node.parent; a; c = a, a = a->parent) {
+            if (auto t = ternaryAt.find(a); t != ternaryAt.end()) {
+                const auto& x = a->as<ConditionalExpressionSyntax>();
+                size_t b = 2 * t->second;  // even keeps the false branch, odd the true one
+                if (c != x.left.get())
+                    out.push_back(b + 1);
+                if (c != x.right.get())
+                    out.push_back(b);
+            }
+            else if (auto f = ifAt.find(a); f != ifAt.end()) {
+                const auto& x = a->as<ConditionalStatementSyntax>();
+                size_t b = baseIf + 2 * f->second;
+                if (c != x.statement.get())
+                    out.push_back(b + 1);
+                if (c != x.elseClause)
+                    out.push_back(b);
+            }
+            else if (auto bo = binopAt.find(a); bo != binopAt.end()) {
+                const auto& x = a->as<BinaryExpressionSyntax>();
+                for (auto [cut, keepLeft] : bo->second)
+                    if ((keepLeft && c == x.right.get()) || (!keepLeft && c == x.left.get()))
+                        out.push_back(cut);
+            }
+            else if (auto cs = caseAt.find(a); cs != caseAt.end()) {
+                const auto& x = a->as<CaseStatementSyntax>();
+                for (size_t k = 0; k < x.items.size(); ++k)
+                    if (c == x.items[k])
+                        if (auto it = cs->second.find(k); it != cs->second.end())
+                            out.push_back(it->second);
+            }
+        }
+        return out;
+    };
+
+    // The signals whose logic holds `node`: see cutStructure() in papercuts.h.
+    auto writesOf = [&](const SyntaxNode& node) -> std::optional<std::set<std::string>> {
+        std::set<std::string> out;
+        auto under = [&](const SyntaxNode& stmt) -> std::optional<std::set<std::string>> {
+            if (!statementWrites(stmt, out))
+                return std::nullopt;
+            return out;
+        };
+        if (node.kind == SyntaxKind::ConditionalStatement || node.kind == SyntaxKind::CaseStatement)
+            return under(node);
+        const SyntaxNode* c = &node;
+        for (const SyntaxNode* a = node.parent; a; c = a, a = a->parent) {
+            if (auto* bin = a->as_if<BinaryExpressionSyntax>(); bin && SyntaxFacts::isAssignmentOperator(bin->kind)) {
+                if (!lhsRoots(*bin->left, out))
+                    return std::nullopt;
+                return out;
+            }
+            if (a->kind == SyntaxKind::ConditionalStatement &&
+                c == a->as<ConditionalStatementSyntax>().predicate.get())
+                return under(*a);
+            if (a->kind == SyntaxKind::CaseStatement) // the selector, or an item's labels
+                return under(*a);
+            if (a->kind == SyntaxKind::EqualsValueClause && a->parent && a->parent->kind == SyntaxKind::Declarator)
+                return std::set<std::string>{std::string(a->parent->as<DeclaratorSyntax>().name.valueText())};
+            if (a->kind == SyntaxKind::StandardCaseItem && c != a->as<StandardCaseItemSyntax>().clause.get())
+                return under(*a->parent);
+            if (a->kind == SyntaxKind::ExpressionStatement || a->kind == SyntaxKind::NamedPortConnection ||
+                a->kind == SyntaxKind::OrderedPortConnection || a->kind == SyntaxKind::ModuleDeclaration)
+                return std::nullopt;
+        }
+        return std::nullopt;
+    };
+
+    // The reads each force-const cut substitutes: one transform with every
+    // candidate signal forced, recording what handle(IdentifierNameSyntax) replaces.
+    std::vector<std::pair<std::string, const SyntaxNode*>> log;
+    clearState();
+    for (const auto* d : constForceNodes)
+        constForceActive[std::string(d->name.valueText())] = false;
+    constReadLog = &log;
+    transform(tree);
+    constReadLog = nullptr;
+    clearState();
+    std::unordered_map<std::string, std::vector<const SyntaxNode*>> readsOf;
+    for (const auto& [name, n] : log)
+        readsOf[name].push_back(n);
+
+    // Const priority, per signal: binop cuts whose dropped operand reads it, and
+    // every item cut of a case whose selector reads it.
+    std::unordered_map<std::string, std::vector<size_t>> overrides;
+    if (constPriority) {
+        for (size_t k = 0; k < binopNodes.size(); ++k) {
+            std::set<std::string> names;
+            const auto* x = binopNodes[k].first;
+            readNames(binopNodes[k].second ? *x->right : *x->left, &portDirections, names);
+            for (const auto& n : names)
+                overrides[n].push_back(baseBinop + k);
+        }
+        for (size_t k = 0; k < caseNodes.size(); ++k) {
+            std::set<std::string> names;
+            readNames(*caseNodes[k].first->expr, &portDirections, names);
+            for (const auto& n : names)
+                overrides[n].push_back(baseCase + k);
+        }
+    }
+
+    std::vector<std::string> recs;
+    recs.reserve(cutCount);
+    auto rec = [&](size_t site, const SyntaxNode& node, const std::optional<std::set<std::string>>& w,
+                   const std::string& extra = "") {
+        recs.push_back("{\"site\":" + std::to_string(site) + ",\"deleted_by\":" + jsonList(deletedBy(node)) +
+                       ",\"writes\":" + jsonNames(w) + extra + "}");
+    };
+    for (size_t k = 0; k < ternaryNodes.size(); ++k)
+        for (int h = 0; h < 2; ++h)
+            rec(2 * k, *ternaryNodes[k], writesOf(*ternaryNodes[k]));
+    for (size_t k = 0; k < ifNodes.size(); ++k)
+        for (int h = 0; h < 2; ++h)
+            rec(baseIf + 2 * k, *ifNodes[k], writesOf(*ifNodes[k]));
+    for (size_t k = 0; k < shrinkNodes.size(); ++k)
+        rec(baseBit + k, *shrinkNodes[k].decl,
+            std::set<std::string>{std::string(shrinkNodes[k].decl->name.valueText())});
+    for (size_t k = 0; k < caseNodes.size(); ++k)
+        rec(baseCase + k, *caseNodes[k].first->items[caseNodes[k].second], writesOf(*caseNodes[k].first));
+    for (size_t k = 0; k < binopNodes.size(); ++k) {
+        size_t site = (k > 0 && binopNodes[k - 1].first == binopNodes[k].first) ? baseBinop + k - 1 : baseBinop + k;
+        rec(site, *binopNodes[k].first, writesOf(*binopNodes[k].first));
+    }
+    for (size_t k = 0; k < constForceNodes.size(); ++k) {
+        std::string name{constForceNodes[k]->name.valueText()};
+        std::string reads = "[";
+        bool first = true;
+        for (const auto* r : readsOf[name]) {
+            reads += std::string(first ? "" : ",") + "{\"deleted_by\":" + jsonList(deletedBy(*r)) +
+                     ",\"writes\":" + jsonNames(writesOf(*r)) + "}";
+            first = false;
+        }
+        reads += "]";
+        std::string extra = ",\"signal\":" + jsonString(name) + ",\"reads\":" + reads +
+                            ",\"overrides\":" + jsonList(overrides[name]);
+        for (int h = 0; h < 2; ++h)
+            rec(baseConst + 2 * k, *constForceNodes[k], std::nullopt, extra);
+    }
+    if (recs.size() != cutCount)
+        throw std::logic_error("cutStructure: " + std::to_string(recs.size()) + " records for " +
+                               std::to_string(cutCount) + " cuts");
+    std::string out = "[";
+    for (size_t k = 0; k < recs.size(); ++k)
+        out += (k ? ",\n" : "\n") + recs[k];
+    return out + "\n]";
+}
+
 std::vector<size_t> Papercutter::cutShrinkWidths() {
     // Aligned 1:1 with cutInfo()/cutAll() indices. Only bitshrink cuts carry a
     // meaningful width (the current bit width of their targeted packed dimension);
@@ -3702,6 +3954,8 @@ void Papercutter::handle(const IdentifierNameSyntax& node) {
     if (!constForceActive.empty()) {
         auto it = constForceActive.find(std::string(node.identifier.valueText()));
         if (it != constForceActive.end() && !isAssignmentWriteTarget(node, &portDirections)) {
+            if (constReadLog)
+                constReadLog->emplace_back(it->first, &node);
             std::string lit = literalInPlaceOf(node, it->second ? "1'b1" : "1'b0");
             if (lit.front() == '(') {
                 std::string trivia;

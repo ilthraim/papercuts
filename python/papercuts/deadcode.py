@@ -27,7 +27,7 @@ clear message; re-run with ``--no-prune-dead``). It is not silently miscompiled.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import pyslang
 from pyslang import Diagnostic
@@ -62,6 +62,10 @@ class PruneStats:
     decls: int = 0     # unused localparams/typedefs removed
     bits: int = 0      # dead bits of partially-dead signals removed
     iters: int = 0     # fixpoint iterations that changed the source
+    # hierarchical paths of the whole signals removed, and the dead bits removed
+    # per path, accumulated over the iterations that were taken
+    removed: set = field(default_factory=set)
+    removed_bits: dict = field(default_factory=dict)
 
     def total(self) -> int:
         return self.signals + self.decls + self.bits
@@ -415,5 +419,8 @@ def prune_dead_source(source, top, *, protect_modules=(), clean_decls=True,
         stats.signals += len(values)
         stats.decls += len(decls)
         stats.bits += sum(len(b) for b in dead_bits.values())
+        stats.removed |= set(values)
+        for hp, b in dead_bits.items():
+            stats.removed_bits.setdefault(hp, set()).update(b)
         best = new_source
     return best, stats

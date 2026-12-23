@@ -191,6 +191,9 @@ NB_MODULE(pypercuts, m) {
         .def("cut_info", &papercuts::Papercutter::cutInfo)
         .def("cut_pairs", &papercuts::Papercutter::cutPairs,
              "Mutually exclusive cut index pairs (the two halves of one site).")
+        .def("cut_structure", [](papercuts::Papercutter& p) { return p.cutStructure(); },
+             "JSON: per cut index, its site, the cuts that delete it, the signals its logic writes, and for "
+             "force-const its reads and the cuts const priority overrides (see Papercutter::cutStructure).")
         .def("cut_shrink_widths", &papercuts::Papercutter::cutShrinkWidths)
         .def("narrow_gaps", &papercuts::Papercutter::narrowGaps,
              "Narrow mode: uses of narrowed signals the last cut left in a form whose meaning "

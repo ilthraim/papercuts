@@ -881,6 +881,9 @@ private:
     std::vector<const DeclaratorSyntax*> constForceNodes;    // 1-bit scalars, one per signal
     std::unordered_map<std::string, bool> constForceActive;  // active run: signal name -> polarity (true=1)
     PortDirections portDirections;  // which instance connections are writes
+    // cutStructure(): when set, handle(IdentifierNameSyntax) records every read a
+    // force-const substitutes, so the export lists exactly the reads the cut rewrites.
+    std::vector<std::pair<std::string, const SyntaxNode*>>* constReadLog = nullptr;
 
     void clearState() {
         nodesToShrink.clear();
@@ -955,6 +958,23 @@ public:
     // counting both inflates the cut count. Built from the same node lists, in the
     // same order, as cutInfo() -- never inferred from the log's line numbers.
     std::vector<std::pair<size_t, size_t>> cutPairs();
+    // The syntax relations between cuts, for building a design space of distinct
+    // cut sets: a JSON array with one record per cut index, in cutInfo() order,
+    // computed on the uncut tree. Each record has
+    //   site        the lowest cut index of the cut's syntax site (pairs share it)
+    //   deleted_by  cuts that, applied alone, delete the site (it lies in a branch
+    //               or operand they drop), nearest enclosing site first
+    //   writes      the signals whose logic contains the site (LHS roots of the
+    //               enclosing assignment; every LHS root under an if/case for a site
+    //               in its condition or for the if/case cut itself; the signal for a
+    //               bit-shrink), or null when the site is in logic that is not only
+    //               assignments (a port connection, a call statement, ...)
+    // and for a force-const cut also
+    //   reads       each read the cut substitutes, {deleted_by, writes}
+    //   overrides   the binop and case cuts const priority gates off while it is on
+    //               (the rule of applyConstPriority, for this signal alone)
+    // Syntax only: nothing here reasons about dead code.
+    std::string cutStructure();
     // Per-cut shrinkable width aligned 1:1 with cutAll() indices: for a bitshrink
     // cut, the current bit width of the targeted packed dimension (so the caller
     // can bound an iterative shrink at width-1); 0 for every non-bitshrink cut.
